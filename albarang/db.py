@@ -140,15 +140,45 @@ def now_text() -> str:
 
 class Ledger:
     def __init__(self, path: str | None = None):
-        self.path = path or default_path()
         self.lock = threading.RLock()
         self.clock = now_text          # 이력에 찍을 시각. 데모 채우기와 테스트에서 바꿔 끼운다
         self._depth = 0
-        self.conn = sqlite3.connect(self.path, check_same_thread=False, isolation_level=None)
-        self.conn.row_factory = sqlite3.Row
-        self.conn.execute("PRAGMA journal_mode=WAL")
-        self.conn.execute("PRAGMA synchronous=NORMAL")
-        self.conn.executescript(SCHEMA)
+        # 지정한 경로에 쓸 수 없는 실행 환경(읽기 전용 파일 시스템, 다른 사용자 번호)에서도
+        # 서버가 일하도록 임시 폴더, 메모리 순으로 물러선다.
+        wanted = path or default_path()
+        candidates = [wanted]
+        fallback = os.path.join(tempfile.gettempdir(), "albarang.db")
+        if path is None and fallback != wanted:
+            candidates.append(fallback)
+        if path is None:
+            candidates.append(":memory:")
+        last_error: Exception | None = None
+        for candidate in candidates:
+            try:
+                self.conn = self._open(candidate)
+                self.path = candidate
+                break
+            except (sqlite3.Error, OSError) as e:
+                last_error = e
+        else:
+            raise last_error  # type: ignore[misc]
+
+    @staticmethod
+    def _open(path: str) -> sqlite3.Connection:
+        conn = sqlite3.connect(path, check_same_thread=False, isolation_level=None)
+        try:
+            conn.row_factory = sqlite3.Row
+            if path != ":memory:":
+                conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute("PRAGMA synchronous=NORMAL")
+            conn.executescript(SCHEMA)
+            # 실제로 쓸 수 있는지 확인한다(읽기 전용이면 여기서 걸린다).
+            conn.execute("CREATE TABLE IF NOT EXISTS _probe (x INTEGER)")
+            conn.execute("DROP TABLE _probe")
+        except Exception:
+            conn.close()
+            raise
+        return conn
 
     # -- 기본 ------------------------------------------------------------
     def q(self, sql: str, args: tuple = ()) -> list[sqlite3.Row]:

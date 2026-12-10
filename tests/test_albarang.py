@@ -517,3 +517,23 @@ def test_estimate_deductions():
         summary.estimate_deductions(1_000_000, "주 20시간", 2030)
     with pytest.raises(UserError):
         summary.estimate_deductions("많이", "주 20시간", 2026)
+
+
+def test_ledger_falls_back_when_path_unwritable(monkeypatch, tmp_path):
+    """지정한 장부 경로에 쓸 수 없어도 서버는 일해야 한다."""
+    blocked = tmp_path / "없는-폴더" / "더-없는-폴더" / "albarang.db"
+    monkeypatch.setenv("ALBARANG_DB", str(blocked))
+    monkeypatch.setattr("tempfile.gettempdir", lambda: str(tmp_path))
+    L = Ledger()
+    assert L.path == str(tmp_path / "albarang.db")
+    demo.ensure_demo(L)
+    assert "666,750원" in service.calc_pay(L, demo.DEMO_ADMIN, "2026-11", "민지")
+
+    monkeypatch.setattr("tempfile.gettempdir", lambda: str(tmp_path / "여기도-없음"))
+    M = Ledger()
+    assert M.path == ":memory:"
+    demo.ensure_demo(M)
+    assert "666,750원" in service.calc_pay(M, demo.DEMO_ADMIN, "2026-11", "민지")
+
+    with pytest.raises(Exception):
+        Ledger(str(blocked))

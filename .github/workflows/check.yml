@@ -1,0 +1,48 @@
+name: check
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  docker:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: 단위 테스트
+        run: |
+          pip install -r requirements.txt pytest
+          python -m pytest -q
+
+      - name: 이미지 빌드
+        run: docker build -t albarang .
+
+      - name: 기본 실행(이미지에 정한 사용자, /data에 저장)
+        run: |
+          docker run -d --name normal -p 8000:8000 albarang
+          for i in $(seq 1 30); do curl -fsS http://127.0.0.1:8000/health && break; sleep 1; done
+          python scripts/e2e_check.py http://127.0.0.1:8000
+
+      - name: 읽기 전용 파일 시스템 + 다른 사용자 번호(임시 폴더만 쓰기 가능)
+        run: |
+          docker run -d --name readonly --read-only --tmpfs /tmp --user 23456:23456 -p 8001:8000 albarang
+          for i in $(seq 1 30); do curl -fsS http://127.0.0.1:8001/health && break; sleep 1; done
+          python scripts/e2e_check.py http://127.0.0.1:8001
+
+      - name: 쓸 곳이 전혀 없는 환경(메모리로 물러섬)
+        run: |
+          docker run -d --name nowrite --read-only --user 23456:23456 -p 8002:8000 albarang
+          for i in $(seq 1 30); do curl -fsS http://127.0.0.1:8002/health && break; sleep 1; done
+          python scripts/e2e_check.py http://127.0.0.1:8002
+
+      - name: 컨테이너 로그
+        if: always()
+        run: |
+          for c in normal readonly nowrite; do echo "== $c"; docker logs $c 2>&1 | tail -30 || true; done
