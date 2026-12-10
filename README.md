@@ -9,13 +9,29 @@
 - 외부 서비스를 부르지 않습니다. API 키나 비밀값이 없습니다.
 - 법률 자문이나 분쟁 판정은 하지 않습니다. 이견은 어디가 얼마나 다른지만 보여 줍니다.
 
+## 에이전트 구성
+
+빌더의 한 플로우 안에서 요청이 다음 순서로 흐릅니다. 넣은 값 전부는 [docs/agent_prompt.md](docs/agent_prompt.md), 설계 배경은 [docs/설계-v2.md](docs/설계-v2.md)에 있습니다.
+
+```
+채팅 입력 → 가드레일 → 스마트 라우터 ─ 계산 → 계산 에이전트 → 채팅 출력
+                                    ├ 장부 → 장부 에이전트(하네스 + 스킬 5개) → 채팅 출력
+                                    └ 그 밖 → 안내 에이전트 → 채팅 출력
+근거 에이전트(도구 모드, Knowledge 검색)를 세 에이전트가 하위 도구로 부른다
+```
+
+- 가드레일: 주민등록번호·계좌·전화번호가 든 입력과 지시문을 무시하라는 입력을 막습니다.
+- 스마트 라우터: 코드가 있으면 장부, 코드 없이 시급과 근무 시간으로 물으면 계산, 인사·근거·범위 밖 질문은 안내로 보냅니다.
+- 스킬: 월말 마감, 새 가게 시작, 이견 조정, 받은 금액 확인, 퇴사 정산.
+- 이 저장소의 MCP 서버가 금액과 판정을 모두 계산합니다.
+
 ## 서버
 
 | 항목 | 값 |
 |---|---|
 | 전송 방식 | MCP Streamable HTTP, 경로 `/mcp`, 상태 없음(stateless), JSON 응답 |
 | 컨테이너 포트 | 8000 (`ALBARANG_PORT`로 변경) |
-| 저장 | 컨테이너 안 SQLite 파일 (`ALBARANG_DB`, 기본 `/data/albarang.db`) |
+| 저장 | 컨테이너 안 SQLite 파일 (`ALBARANG_DB`, 기본 `/data/albarang.db`). 그 경로에 쓸 수 없으면 임시 폴더, 메모리 순으로 물러섭니다 |
 | 의존성 | MCP Python SDK(`mcp`) 하나 |
 | 상태 확인 | `GET /health` |
 
@@ -110,6 +126,8 @@ docker build -t albarang . && docker run --rm -p 8000:8000 albarang
 pip install pytest
 python -m pytest -q                                   # 계산·입력·장부 흐름
 python scripts/e2e_check.py http://127.0.0.1:8000     # 떠 있는 서버를 MCP 클라이언트로 점검(시나리오마다 5회 반복 일치)
+# 배포한 Agent의 운영 엔드포인트 점검(키는 환경 변수 AGENTBUILDER_API_KEY로만 받는다)
+python scripts/endpoint_check.py https://<릴리즈 주소>
 ```
 
 ## 빌더에 올리기
