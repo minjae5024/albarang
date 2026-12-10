@@ -544,3 +544,31 @@ def test_ledger_falls_back_when_path_unwritable(monkeypatch, tmp_path):
 
     with pytest.raises(Exception):
         Ledger(str(blocked))
+
+
+def test_outputs_have_no_tilde(tmp_path):
+    """물결표 두 개가 한 문단에 있으면 채팅 화면에서 취소선으로 바뀌므로 출력에 쓰지 않는다."""
+    L = Ledger(str(tmp_path / "t.db"))
+    demo.ensure_demo(L)
+    A, M, J = codes(demo.practice_store(L))[:3]
+    outs = [
+        service.quick_calc(10_320, "월수금 10:00-15:30 휴게30, 토 18:00-24:00 휴게30", True, 2026),
+        service.compare_plans(10_320, "주 15시간", "주 14시간", False, 2026),
+        service.my_page(L, A), service.my_page(L, M),
+        service.draft_contract(L, A, "민지"),
+        service.view_week(L, M, "2026-11-18"),
+        service.review_logs(L, A, "2026-11", "민지"),
+        service.calc_pay(L, A, "2026-11", "민지"),
+        service.view_payslip(L, J, "2026-11"),
+        service.check_received(L, J, "2026-11", 1_000_000),
+        service.show_basis("주휴"), service.show_basis("가산"), service.show_basis("범위"),
+        audit.view_history(L, M, "", "2026-11-25"),
+        audit.verify_ledger(L, A),
+        summary.store_summary(L, A, "2026-11"),
+        summary.month_close(L, A, "2026-11"),
+        summary.estimate_deductions(779_625, "월수금 10:00-15:30 휴게30", 2026),
+        service.accept_logs(L, A, "2026-11-25", "", "민지"),
+        service.add_worker(L, A, "서연", 10_320, "화목 18:00-23:00, 토 18:00-24:00 휴게30", "2026-11-02"),
+    ]
+    for o in outs:
+        assert "~" not in o, o

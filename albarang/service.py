@@ -241,7 +241,7 @@ def pay_block(r: core.PayResult) -> list[str]:
 def week_block(r: core.PayResult) -> list[str]:
     lines = []
     for w in r.weeks:
-        span = f"{w.monday.month}/{w.monday.day}~{w.sunday.month}/{w.sunday.day}"
+        span = f"{w.monday.month}/{w.monday.day}-{w.sunday.month}/{w.sunday.day}"
         if w.state == "earned":
             lines.append(f"- {span}: 발생 {fmt_minutes(w.minutes)} ({w.reason})")
         elif w.state == "hold":
@@ -428,10 +428,10 @@ def calc_severance(hourly_wage, schedule, start_date, last_date) -> str:
 def create_store(ledger: Ledger, store_name, five_or_more: bool = False, payday: int = 10) -> str:
     name = str(store_name or "").strip()
     if not 1 <= len(name) <= 30:
-        raise UserError("가게 이름을 1~30자로 알려 주세요.")
+        raise UserError("가게 이름을 30자 안으로 알려 주세요.")
     pd = int(payday or 10)
     if not 1 <= pd <= 31:
-        raise UserError("임금 지급일은 1~31 사이 날짜로 알려 주세요.")
+        raise UserError("임금 지급일은 1일부터 31일 사이 날짜로 알려 주세요.")
     store = ledger.create_store(name, bool(five_or_more), pd)
     return "\n".join([
         f"[가게 만들기] '{name}' 장부를 만들었어요.",
@@ -450,7 +450,7 @@ def worker_summary(store, worker) -> list[str]:
     pattern = worker_pattern(worker)
     weekly = core.pattern_minutes(pattern)
     hol = core.holiday_minutes(weekly)
-    period = worker["start_date"] + " ~ " + (worker["end_date"] or "기간을 정하지 않음")
+    period = worker["start_date"] + "부터 " + ((worker["end_date"] + "까지") if worker["end_date"] else "(기간을 정하지 않음)")
     lines = [
         f"- 이름: {worker['name']}",
         f"- 시급: {won(worker['wage'])}",
@@ -501,7 +501,7 @@ def add_worker(ledger: Ledger, admin_code, name, hourly_wage, schedule, start_da
     writable(ctx)
     nm = str(name or "").strip()
     if not 1 <= len(nm) <= 20:
-        raise UserError("직원 이름(별칭 가능)을 1~20자로 알려 주세요.")
+        raise UserError("직원 이름(별칭 가능)을 20자 안으로 알려 주세요.")
     wage = check_wage(hourly_wage)
     pattern = core.parse_pattern(schedule)
     start = core.parse_date(start_date, "근무 시작일")
@@ -639,7 +639,7 @@ def draft_contract(ledger: Ledger, code, worker: str = "") -> str:
         "4. 근로일과 근로일별 근로시간",
     ]
     for d, sh in pattern.items():
-        out.append(f"   - {core.WEEKDAYS[d]}요일: {core.fmt_clock(sh.start)}~{core.fmt_clock(sh.end)}, "
+        out.append(f"   - {core.WEEKDAYS[d]}요일: {core.fmt_clock(sh.start)}-{core.fmt_clock(sh.end)}, "
                    f"휴게 {fmt_minutes(sh.brk) if sh.brk else '없음'}, 실근로 {fmt_minutes(sh.worked)}")
     out += [
         f"   - 주 소정근로시간: {fmt_minutes(weekly)}",
@@ -688,7 +688,7 @@ def view_week(ledger: Ledger, code, date_text: str = "", worker: str = "") -> st
     for ch in ledger.changes(w["id"], monday, sunday, "pending"):
         pending.setdefault(date.fromisoformat(ch["day"]), []).append(ch)
     out = [
-        f"[주간 근무표] {store['name']} · {w['name']} · {monday.isoformat()}(월) ~ {sunday.isoformat()}(일)",
+        f"[주간 근무표] {store['name']} · {w['name']} · {monday.isoformat()}(월)부터 {sunday.isoformat()}(일)까지",
     ]
     planned_min = 0
     for d in sorted(days):
@@ -741,7 +741,7 @@ def propose_change(ledger: Ledger, code, date_text, change, worker: str = "", re
     shift = None if off else core.parse_shift(ch_text)
     day = build_days(ledger, w, d, d)[d]
     if not day.employed:
-        raise UserError(f"{fmt_date(d)}은 계약 기간({w['start_date']} ~ {w['end_date'] or '정함 없음'}) 밖이에요.")
+        raise UserError(f"{fmt_date(d)}은 계약 기간({w['start_date']}부터 {(w['end_date'] + '까지') if w['end_date'] else '기간 정함 없음'}) 밖이에요.")
     if day.planned == shift:
         return f"[근무 변경] {fmt_date(d)}은 이미 {'쉬는 날' if shift is None else shift.text()}이에요. 바꿀 것이 없어요."
     for ch in ledger.changes(w["id"], d, d, "pending"):
@@ -823,7 +823,7 @@ def log_work(ledger: Ledger, code, date_text, time_text, worker: str = "") -> st
     claim: Shift | str = "absent" if t.replace(" ", "") in ("결근", "안나옴", "무단결근", "안나감") else core.parse_shift(t)
     day = build_days(ledger, w, d, d)[d]
     if not day.employed:
-        raise UserError(f"{fmt_date(d)}은 계약 기간({w['start_date']} ~ {w['end_date'] or '정함 없음'}) 밖이에요.")
+        raise UserError(f"{fmt_date(d)}은 계약 기간({w['start_date']}부터 {(w['end_date'] + '까지') if w['end_date'] else '기간 정함 없음'}) 밖이에요.")
     mine_before = day.owner_claim if ctx.role == "owner" else day.worker_claim
     theirs = day.worker_claim if ctx.role == "owner" else day.owner_claim
     ledger.set_claim(w["id"], d, ctx.role, claim)

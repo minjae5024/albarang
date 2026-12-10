@@ -155,7 +155,7 @@ class Shift:
         return min(total, self.worked)
 
     def text(self) -> str:
-        s = f"{fmt_clock(self.start)}~{fmt_clock(self.end)}"
+        s = f"{fmt_clock(self.start)}-{fmt_clock(self.end)}"
         if self.brk:
             s += f" (휴게 {fmt_minutes(self.brk)}, 실근로 {fmt_minutes(self.worked)})"
         else:
