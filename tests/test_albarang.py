@@ -535,5 +535,12 @@ def test_ledger_falls_back_when_path_unwritable(monkeypatch, tmp_path):
     demo.ensure_demo(M)
     assert "666,750원" in service.calc_pay(M, demo.DEMO_ADMIN, "2026-11", "민지")
 
+    def no_tmp():
+        raise FileNotFoundError("No usable temporary directory found")
+
+    monkeypatch.setattr("tempfile.gettempdir", no_tmp)
+    N = Ledger()
+    assert N.path == ":memory:"
+
     with pytest.raises(Exception):
         Ledger(str(blocked))

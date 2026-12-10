@@ -145,12 +145,19 @@ class Ledger:
         self._depth = 0
         # 지정한 경로에 쓸 수 없는 실행 환경(읽기 전용 파일 시스템, 다른 사용자 번호)에서도
         # 서버가 일하도록 임시 폴더, 메모리 순으로 물러선다.
-        wanted = path or default_path()
-        candidates = [wanted]
-        fallback = os.path.join(tempfile.gettempdir(), "albarang.db")
-        if path is None and fallback != wanted:
-            candidates.append(fallback)
-        if path is None:
+        candidates: list[str] = []
+        if path is not None:
+            candidates.append(path)
+        else:
+            if os.environ.get("ALBARANG_DB"):
+                candidates.append(os.environ["ALBARANG_DB"])
+            try:
+                # 쓸 수 있는 임시 폴더가 하나도 없으면 gettempdir가 오류를 낸다.
+                fallback = os.path.join(tempfile.gettempdir(), "albarang.db")
+                if fallback not in candidates:
+                    candidates.append(fallback)
+            except OSError:
+                pass
             candidates.append(":memory:")
         last_error: Exception | None = None
         for candidate in candidates:
