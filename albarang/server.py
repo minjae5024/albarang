@@ -17,7 +17,7 @@ from mcp.types import ToolAnnotations
 from starlette.requests import Request
 from starlette.responses import JSONResponse
 
-from . import demo, service
+from . import archive, audit, demo, service, summary
 from .core import UserError
 from .db import Ledger
 
@@ -292,6 +292,95 @@ def check_received(invite_code: str, month: str, received_amount: int) -> str:
     invite_code: 초대 코드(A-로 시작). month: 임금을 계산한 달(YYYY-MM). received_amount: 받은 금액(원).
     """
     return service.check_received(ledger(), invite_code, month, received_amount)
+
+
+# -- 변경 이력과 검증 (v1.1) ------------------------------------------------------
+
+@tool("변경 이력 보기", read_only=True)
+def view_history(code: str, month: str = "", date: str = "", worker: str = "") -> str:
+    """장부가 언제 누구에 의해 어떻게 바뀌었는지 변경 이력을 본다(근무 기록, 기록 수락, 근무 변경, 명세서 발급 등).
+    '누가 언제 고쳤어?', '25일 기록 이력 보여 줘', '11월 변경 이력'에 쓴다. 알바는 자기 이력만 본다.
+
+    code: 관리 코드 또는 초대 코드. month: 볼 달(YYYY-MM). date: 볼 날짜(YYYY-MM-DD). 둘 다 비우면 최근 이력.
+    worker: 직원 이름(관리 코드에서 한 직원만 볼 때).
+    """
+    return audit.view_history(ledger(), code, month, date, worker)
+
+
+@tool("장부 이력 검증", read_only=True)
+def verify_ledger(code: str) -> str:
+    """장부 변경 이력의 해시를 처음부터 다시 계산해, 저장된 뒤 고쳐진 이력이 없는지 확인하고 마지막 검증값을 알려 준다.
+    '장부 검증해 줘', '기록이 조작되지 않았는지 확인해 줘', '검증값 알려 줘'에 쓴다.
+
+    code: 관리 코드 또는 초대 코드.
+    """
+    return audit.verify_ledger(ledger(), code)
+
+
+@tool("임금명세서 검증", read_only=True)
+def verify_payslip(code: str, month: str, worker: str = "", seal: str = "") -> str:
+    """발급된 임금명세서가 지금 장부와 맞는지 확인한다. 발급 뒤 바뀐 근무 기록이 있으면 보여 주고 다시 발급이 필요한지 알려 준다.
+    '명세서 검증해 줘', '명세서 발급하고 나서 기록 바뀐 거 있어?', '이 검증값 맞아?'에 쓴다.
+
+    code: 관리 코드 또는 초대 코드. month: 임금을 계산한 달(YYYY-MM). worker: 직원 이름.
+    seal: 받은 명세서에 적힌 검증값 8자(있으면 대조한다).
+    """
+    return audit.verify_payslip(ledger(), code, month, worker, seal)
+
+
+# -- 보관과 복원 (v1.1) -----------------------------------------------------------
+
+@tool("장부 보관 코드 만들기", read_only=True)
+def export_ledger(admin_code: str) -> str:
+    """사장이 가게 장부 전체(직원, 근무 변경, 근무 기록, 명세서)를 보관 코드 한 줄로 내보낸다.
+    '장부 백업해 줘', '보관 코드 만들어 줘'에 쓴다. 돌려받은 보관 코드는 한 글자도 바꾸지 말고 그대로 전달한다.
+
+    admin_code: 관리 코드(G-로 시작).
+    """
+    return archive.export_ledger(ledger(), admin_code)
+
+
+@tool("보관 코드로 장부 복원")
+def import_ledger(backup_code: str) -> str:
+    """보관 코드로 가게 장부를 되살린다. 관리 코드와 초대 코드는 보관할 때와 같게 복원된다. 이미 있는 장부는 덮어쓰지 않는다.
+    '이 보관 코드로 복원해 줘', '장부가 지워졌어'에 쓴다.
+
+    backup_code: 'ALB1.'으로 시작하는 보관 코드 전체. 한 글자도 바꾸지 말고 그대로 넣는다.
+    """
+    return archive.import_ledger(ledger(), backup_code)
+
+
+# -- 사장용 종합 (v1.1) -----------------------------------------------------------
+
+@tool("가게 인건비 요약", read_only=True)
+def store_summary(admin_code: str, month: str) -> str:
+    """사장이 한 달의 가게 전체 인건비를 본다. 직원별 금액과 기본급·주휴수당·가산 합계, 미확정 일수를 보여 준다.
+    '이번 달 인건비 얼마야?', '가게 전체 급여 합계', '직원별로 비교해 줘'에 쓴다.
+
+    admin_code: 관리 코드(G-로 시작). month: 볼 달(YYYY-MM).
+    """
+    return summary.store_summary(ledger(), admin_code, month)
+
+
+@tool("월말 마감 점검", read_only=True)
+def month_close(admin_code: str, month: str) -> str:
+    """사장이 한 달 마감 상태를 한 번에 점검한다. 직원별 확정 여부, 확인 대기·이견·기록 없는 날, 명세서 발급 여부와 남은 일을 순서대로 알려 준다.
+    '이번 달 마감해 줘', '마감 점검', '월급 정산 전에 뭐 남았어?'에 쓴다.
+
+    admin_code: 관리 코드(G-로 시작). month: 마감할 달(YYYY-MM).
+    """
+    return summary.month_close(ledger(), admin_code, month)
+
+
+@tool("4대보험 예상 공제", read_only=True)
+def estimate_deductions(monthly_pay: int, schedule: str, year: int = 0) -> str:
+    """한 달 임금과 근무 시간으로 4대보험 근로자 부담 예상액(국민연금, 건강보험, 장기요양, 고용보험)과 가입 대상 여부를 계산한다. 소득세는 계산하지 않는다.
+    '4대보험 얼마 떼?', '공제하면 얼마 받아?', '보험료 예상해 줘'에 쓴다.
+
+    monthly_pay: 한 달 임금(세전, 원). schedule: '월수금 10:00-15:30 휴게30', '주3일 5시간', '주 20시간' 형식.
+    year: 요율 기준 연도(2026 또는 2027). 비우면 올해.
+    """
+    return summary.estimate_deductions(monthly_pay, schedule, year)
 
 
 @mcp.custom_route("/health", methods=["GET"])

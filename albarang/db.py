@@ -1,17 +1,25 @@
-"""장부 저장소(SQLite, 표준 라이브러리만 사용)."""
+"""장부 저장소(SQLite, 표준 라이브러리만 사용).
+
+장부를 바꾸는 일은 모두 변경 이력(events)에 함께 남긴다. 이력은 앞 이력의 해시를 이어 붙여,
+중간을 고치면 그 뒤 해시가 모두 어긋나게 한다.
+"""
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import secrets
 import sqlite3
 import tempfile
 import threading
-from datetime import date
+from contextlib import contextmanager
+from datetime import date, datetime, timedelta, timezone
 
 from .core import Shift, UserError
 
 CODE_ALPHABET = "ABCDEFGHJKMNPQRSTUVWXYZ23456789"  # 헷갈리는 I, L, O, 0, 1 제외
+GENESIS = "0" * 64
+KST = timezone(timedelta(hours=9))
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS stores (
@@ -59,6 +67,19 @@ CREATE TABLE IF NOT EXISTS payslips (
     data TEXT NOT NULL,
     PRIMARY KEY (worker_id, month)
 );
+CREATE TABLE IF NOT EXISTS events (
+    id INTEGER PRIMARY KEY,
+    store_id INTEGER NOT NULL REFERENCES stores(id),
+    seq INTEGER NOT NULL,
+    at TEXT NOT NULL,
+    actor TEXT NOT NULL,
+    worker TEXT NOT NULL DEFAULT '',
+    kind TEXT NOT NULL,
+    detail TEXT NOT NULL,
+    prev_hash TEXT NOT NULL,
+    hash TEXT NOT NULL,
+    UNIQUE (store_id, seq)
+);
 """
 
 
@@ -95,10 +116,34 @@ def claim_from(text: str | None) -> Shift | str | None:
     return Shift.from_json(d)
 
 
+def claim_data(claim: Shift | str | None) -> dict | None:
+    """이력에 남길 근무 주장."""
+    if claim is None:
+        return None
+    if claim == "absent":
+        return {"absent": True}
+    return claim.to_json()
+
+
+def canonical(detail: dict) -> str:
+    return json.dumps(detail, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+
+
+def event_hash(prev_hash: str, seq: int, at: str, actor: str, worker: str, kind: str, detail_text: str) -> str:
+    body = "\n".join([prev_hash, str(seq), at, actor, worker, kind, detail_text])
+    return hashlib.sha256(body.encode("utf-8")).hexdigest()
+
+
+def now_text() -> str:
+    return datetime.now(KST).strftime("%Y-%m-%d %H:%M:%S")
+
+
 class Ledger:
     def __init__(self, path: str | None = None):
         self.path = path or default_path()
         self.lock = threading.RLock()
+        self.clock = now_text          # 이력에 찍을 시각. 데모 채우기와 테스트에서 바꿔 끼운다
+        self._depth = 0
         self.conn = sqlite3.connect(self.path, check_same_thread=False, isolation_level=None)
         self.conn.row_factory = sqlite3.Row
         self.conn.execute("PRAGMA journal_mode=WAL")
@@ -118,15 +163,72 @@ class Ledger:
         with self.lock:
             return self.conn.execute(sql, args).lastrowid
 
+    @contextmanager
+    def tx(self):
+        """장부 변경과 이력 기록을 한 묶음으로 처리한다. 중첩해서 써도 가장 바깥에서만 확정한다."""
+        with self.lock:
+            outer = self._depth == 0
+            if outer:
+                self.conn.execute("BEGIN IMMEDIATE")
+            self._depth += 1
+            try:
+                yield
+            except BaseException:
+                self._depth -= 1
+                if outer:
+                    self.conn.execute("ROLLBACK")
+                raise
+            else:
+                self._depth -= 1
+                if outer:
+                    self.conn.execute("COMMIT")
+
+    # -- 변경 이력 --------------------------------------------------------
+    def record(self, store_id: int, actor: str, kind: str, detail: dict, worker: str = "",
+               at: str | None = None) -> sqlite3.Row:
+        with self.tx():
+            last = self.one("SELECT seq, hash FROM events WHERE store_id=? ORDER BY seq DESC LIMIT 1", (store_id,))
+            seq = (last["seq"] + 1) if last else 1
+            prev = last["hash"] if last else GENESIS
+            stamp = at or self.clock()
+            text = canonical(detail)
+            h = event_hash(prev, seq, stamp, actor, worker, kind, text)
+            eid = self.run(
+                "INSERT INTO events (store_id, seq, at, actor, worker, kind, detail, prev_hash, hash)"
+                " VALUES (?,?,?,?,?,?,?,?,?)",
+                (store_id, seq, stamp, actor, worker, kind, text, prev, h),
+            )
+            return self.one("SELECT * FROM events WHERE id=?", (eid,))
+
+    def events(self, store_id: int) -> list[sqlite3.Row]:
+        return self.q("SELECT * FROM events WHERE store_id=? ORDER BY seq", (store_id,))
+
+    def verify(self, store_id: int) -> tuple[bool, int, str, int]:
+        """이력 해시를 처음부터 다시 계산한다. (모두 맞음, 건수, 마지막 해시, 처음 어긋난 순번)"""
+        prev = GENESIS
+        count = 0
+        for i, e in enumerate(self.events(store_id), start=1):
+            expect = event_hash(prev, e["seq"], e["at"], e["actor"], e["worker"], e["kind"], e["detail"])
+            if e["seq"] != i or e["prev_hash"] != prev or e["hash"] != expect:
+                return False, count, prev, e["seq"]
+            prev = e["hash"]
+            count += 1
+        return True, count, prev, 0
+
+    def _worker(self, worker_id: int) -> sqlite3.Row:
+        return self.one("SELECT * FROM workers WHERE id=?", (worker_id,))
+
     # -- 가게·직원 --------------------------------------------------------
     def create_store(self, name: str, five_plus: bool, payday: int, admin_code: str | None = None,
-                     readonly: bool = False) -> sqlite3.Row:
-        with self.lock:
+                     readonly: bool = False, at: str | None = None) -> sqlite3.Row:
+        with self.tx():
             code = admin_code or self._fresh_code("G")
             sid = self.run(
                 "INSERT INTO stores (name, five_plus, payday, admin_code, readonly) VALUES (?,?,?,?,?)",
                 (name, int(five_plus), payday, code, int(readonly)),
             )
+            self.record(sid, "owner", "store_created",
+                        {"name": name, "five_plus": bool(five_plus), "payday": payday}, at=at)
             return self.one("SELECT * FROM stores WHERE id=?", (sid,))
 
     def _fresh_code(self, prefix: str) -> str:
@@ -137,18 +239,23 @@ class Ledger:
                 return code
 
     def add_worker(self, store_id: int, name: str, wage: int, pattern: dict[int, Shift], start: date,
-                   end: date | None, duty: str, invite_code: str | None = None, confirmed: bool = False) -> sqlite3.Row:
-        with self.lock:
+                   end: date | None, duty: str, invite_code: str | None = None,
+                   at: str | None = None) -> sqlite3.Row:
+        with self.tx():
             if self.one("SELECT 1 FROM workers WHERE store_id=? AND name=?", (store_id, name)):
                 raise UserError(f"'{name}' 이름의 직원이 이미 등록돼 있어요. 다른 이름(별칭)으로 등록해 주세요.")
             code = invite_code or self._fresh_code("A")
+            pattern_data = {str(k): v.to_json() for k, v in pattern.items()}
             wid = self.run(
                 "INSERT INTO workers (store_id, name, wage, pattern, start_date, end_date, duty, invite_code, confirmed)"
-                " VALUES (?,?,?,?,?,?,?,?,?)",
-                (store_id, name, wage, json.dumps({str(k): v.to_json() for k, v in pattern.items()}),
-                 start.isoformat(), end.isoformat() if end else None, duty, code, int(confirmed)),
+                " VALUES (?,?,?,?,?,?,?,?,0)",
+                (store_id, name, wage, json.dumps(pattern_data), start.isoformat(),
+                 end.isoformat() if end else None, duty, code),
             )
-            return self.one("SELECT * FROM workers WHERE id=?", (wid,))
+            self.record(store_id, "owner", "worker_added",
+                        {"wage": wage, "pattern": pattern_data, "start": start.isoformat(),
+                         "end": end.isoformat() if end else None, "duty": duty}, worker=name, at=at)
+            return self._worker(wid)
 
     def store_by_admin(self, code: str) -> sqlite3.Row | None:
         return self.one("SELECT * FROM stores WHERE admin_code=?", (code,))
@@ -162,19 +269,26 @@ class Ledger:
     def workers(self, store_id: int) -> list[sqlite3.Row]:
         return self.q("SELECT * FROM workers WHERE store_id=? ORDER BY id", (store_id,))
 
-    def set_confirmed(self, worker_id: int) -> None:
-        self.run("UPDATE workers SET confirmed=1 WHERE id=?", (worker_id,))
+    def set_confirmed(self, worker_id: int, at: str | None = None) -> None:
+        with self.tx():
+            w = self._worker(worker_id)
+            self.run("UPDATE workers SET confirmed=1 WHERE id=?", (worker_id,))
+            self.record(w["store_id"], "worker", "contract_confirmed", {}, worker=w["name"], at=at)
 
     # -- 근무 변경 --------------------------------------------------------
     def add_change(self, worker_id: int, day: date, shift: Shift | None, proposer: str, reason: str,
-                   status: str = "pending") -> sqlite3.Row:
-        with self.lock:
+                   at: str | None = None) -> sqlite3.Row:
+        with self.tx():
+            w = self._worker(worker_id)
             row = self.one("SELECT COALESCE(MAX(no), 0) + 1 AS n FROM changes WHERE worker_id=?", (worker_id,))
             cid = self.run(
-                "INSERT INTO changes (worker_id, no, day, shift, proposer, reason, status) VALUES (?,?,?,?,?,?,?)",
+                "INSERT INTO changes (worker_id, no, day, shift, proposer, reason, status) VALUES (?,?,?,?,?,?,'pending')",
                 (worker_id, row["n"], day.isoformat(), json.dumps(shift.to_json()) if shift else None,
-                 proposer, reason, status),
+                 proposer, reason),
             )
+            self.record(w["store_id"], proposer, "change_proposed",
+                        {"no": row["n"], "day": day.isoformat(), "shift": shift.to_json() if shift else None,
+                         "reason": reason}, worker=w["name"], at=at)
             return self.one("SELECT * FROM changes WHERE id=?", (cid,))
 
     def changes(self, worker_id: int, start: date | None = None, end: date | None = None,
@@ -194,8 +308,13 @@ class Ledger:
     def change(self, worker_id: int, no: int) -> sqlite3.Row | None:
         return self.one("SELECT * FROM changes WHERE worker_id=? AND no=?", (worker_id, no))
 
-    def set_change_status(self, change_id: int, status: str) -> None:
-        self.run("UPDATE changes SET status=? WHERE id=?", (status, change_id))
+    def set_change_status(self, change_id: int, status: str, actor: str, at: str | None = None) -> None:
+        with self.tx():
+            ch = self.one("SELECT * FROM changes WHERE id=?", (change_id,))
+            w = self._worker(ch["worker_id"])
+            self.run("UPDATE changes SET status=? WHERE id=?", (status, change_id))
+            self.record(w["store_id"], actor, "change_answered",
+                        {"no": ch["no"], "day": ch["day"], "result": status}, worker=w["name"], at=at)
 
     # -- 근무 기록 --------------------------------------------------------
     def log(self, worker_id: int, day: date) -> sqlite3.Row | None:
@@ -205,20 +324,39 @@ class Ledger:
         return self.q("SELECT * FROM logs WHERE worker_id=? AND day>=? AND day<=? ORDER BY day",
                       (worker_id, start.isoformat(), end.isoformat()))
 
-    def set_claim(self, worker_id: int, day: date, side: str, claim: Shift | str | None) -> None:
+    def set_claim(self, worker_id: int, day: date, side: str, claim: Shift | str | None,
+                  accepted: bool = False, at: str | None = None) -> None:
+        """side(owner/worker)의 근무 기록을 남긴다. accepted면 상대 기록을 받아들인 것이다."""
         col = "worker_claim" if side == "worker" else "owner_claim"
-        with self.lock:
-            if self.log(worker_id, day):
+        with self.tx():
+            w = self._worker(worker_id)
+            row = self.log(worker_id, day)
+            before = claim_from(row[col]) if row else None
+            if row:
                 self.run(f"UPDATE logs SET {col}=? WHERE worker_id=? AND day=?",
                          (claim_json(claim), worker_id, day.isoformat()))
             else:
                 self.run(f"INSERT INTO logs (worker_id, day, {col}) VALUES (?,?,?)",
                          (worker_id, day.isoformat(), claim_json(claim)))
+            if before != claim:
+                self.record(w["store_id"], side, "log_accepted" if accepted else "log_recorded",
+                            {"day": day.isoformat(), "before": claim_data(before), "after": claim_data(claim)},
+                            worker=w["name"], at=at)
 
     # -- 명세서 -----------------------------------------------------------
-    def save_payslip(self, worker_id: int, month: str, data: dict) -> None:
-        self.run("INSERT OR REPLACE INTO payslips (worker_id, month, data) VALUES (?,?,?)",
-                 (worker_id, month, json.dumps(data, ensure_ascii=False)))
+    def save_payslip(self, worker_id: int, month: str, data: dict, at: str | None = None) -> dict:
+        """명세서를 저장하고, 발급 이력의 해시 앞 8자를 검증값(seal)으로 붙여 돌려준다."""
+        with self.tx():
+            w = self._worker(worker_id)
+            event = self.record(
+                w["store_id"], "owner", "payslip_issued",
+                {"month": month, "total": data["total"], "deduct_total": data["deduct_total"], "net": data["net"]},
+                worker=w["name"], at=at,
+            )
+            data = dict(data, seal=event["hash"][:8], seal_seq=event["seq"], issued_at=event["at"])
+            self.run("INSERT OR REPLACE INTO payslips (worker_id, month, data) VALUES (?,?,?)",
+                     (worker_id, month, json.dumps(data, ensure_ascii=False)))
+            return data
 
     def payslip(self, worker_id: int, month: str) -> dict | None:
         row = self.one("SELECT data FROM payslips WHERE worker_id=? AND month=?", (worker_id, month))
@@ -226,13 +364,14 @@ class Ledger:
 
     # -- 지우기(데모 다시 채우기용) ------------------------------------------
     def delete_store(self, admin_code: str) -> None:
-        with self.lock:
+        with self.tx():
             store = self.store_by_admin(admin_code)
             if not store:
                 return
             for w in self.workers(store["id"]):
                 for table in ("changes", "logs", "payslips"):
                     self.run(f"DELETE FROM {table} WHERE worker_id=?", (w["id"],))
+            self.run("DELETE FROM events WHERE store_id=?", (store["id"],))
             self.run("DELETE FROM workers WHERE store_id=?", (store["id"],))
             self.run("DELETE FROM stores WHERE id=?", (store["id"],))
 

@@ -35,6 +35,15 @@ SCENARIOS = [
     ("log_work", {"code": "A-MINJI26", "date": "2026-12-02", "time": "10:00-15:30 휴게30"}, "읽기 전용"),
     ("calc_pay", {"code": "G-XXXXXX", "month": "2026-11"}, "찾지 못했어요"),
     ("quick_calc", {"hourly_wage": 10320, "schedule": "아무 때나"}, "[안내]"),
+    # v1.1
+    ("view_history", {"code": "A-MINJI26", "date": "2026-11-25"}, "[86d1f5f9]"),
+    ("verify_ledger", {"code": "G-DEMO26"}, "마지막 검증값: dc0aa3f9"),
+    ("verify_payslip", {"code": "A-JUNHO26", "month": "2026-11", "seal": "dc0aa3f9"}, "결과: 통과"),
+    ("store_summary", {"admin_code": "G-DEMO26", "month": "2026-11"}, "합계(세전): 1,706,250원"),
+    ("month_close", {"admin_code": "G-DEMO26", "month": "2026-11"}, "마감 완료 1명 / 전체 2명"),
+    ("estimate_deductions", {"monthly_pay": 779625, "schedule": "월수금 10:00-15:30 휴게30", "year": 2026},
+     "75,757원"),
+    ("export_ledger", {"admin_code": "G-DEMO26"}, "ALB1."),
 ]
 
 
@@ -74,6 +83,9 @@ async def main() -> int:
                 ("issue_payslip", {"admin_code": a, "month": "2026-11", "worker": "민지",
                                    "deductions": "고용보험 6120"}, "773,505원"),
                 ("check_received", {"invite_code": m, "month": "2026-11", "received_amount": 773505}, "같아요"),
+                ("month_close", {"admin_code": a, "month": "2026-11"}, "마감 완료 2명 / 전체 2명"),
+                ("verify_payslip", {"code": m, "month": "2026-11"}, "결과: 통과"),
+                ("verify_ledger", {"code": m}, "결과: 통과"),
             ]
             for name, args, expect in steps:
                 o = text_of(await session.call_tool(name, args))

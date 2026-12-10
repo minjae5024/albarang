@@ -793,10 +793,10 @@ def answer_change(ledger: Ledger, code, number, accept: bool = True, worker: str
     if ch["proposer"] == ctx.role:
         raise UserError(f"요청 {no}번은 {ctx.me_subj} 올린 요청이라 {ctx.other_subj} 답해야 해요.")
     if accept:
-        ledger.set_change_status(ch["id"], "accepted")
+        ledger.set_change_status(ch["id"], "accepted", ctx.role)
         for other in ledger.changes(w["id"], d, d, "pending"):
             if other["id"] != ch["id"]:
-                ledger.set_change_status(other["id"], "rejected")
+                ledger.set_change_status(other["id"], "rejected", ctx.role)
         return "\n".join([
             f"[근무 변경 확정] {w['name']} · {fmt_date(d)} → {what}",
             "양쪽이 합의한 변경이라 이 날의 소정근로로 계산해요." if ch["shift"]
@@ -804,7 +804,7 @@ def answer_change(ledger: Ledger, code, number, accept: bool = True, worker: str
             "",
             "이어서 할 수 있는 말: \"그 주 근무표 보여 줘\"",
         ])
-    ledger.set_change_status(ch["id"], "rejected")
+    ledger.set_change_status(ch["id"], "rejected", ctx.role)
     return f"[근무 변경 거절] {w['name']} · {fmt_date(d)} → {what} 요청을 거절했어요. 근무표는 그대로예요."
 
 
@@ -961,7 +961,7 @@ def accept_logs(ledger: Ledger, code, date_text: str = "", month: str = "", work
         if mine is not None and not has_date:
             skipped.append(d)          # 이견은 날짜를 짚어서만 맞춘다
             continue
-        ledger.set_claim(w["id"], d, ctx.role, theirs)
+        ledger.set_claim(w["id"], d, ctx.role, theirs, accepted=True)
         done.append((d, theirs, mine))
     title = f"[근무 기록 확인] {w['name']}"
     if not done and not skipped:
@@ -1080,6 +1080,8 @@ def payslip_text(store, worker, data: dict) -> list[str]:
         "",
         f"실지급액: {won(data['total'])} − {won(data['deduct_total'])} = {won(data['net'])}",
     ]
+    if data.get("seal"):
+        out += ["", f"검증값: {data['seal']} (발급 시점의 장부 이력 해시. 발급 뒤 기록이 바뀌었는지 확인할 때 써요)"]
     return out
 
 
@@ -1120,12 +1122,12 @@ def issue_payslip(ledger: Ledger, admin_code, month, worker: str = "", deduction
         "work_days": r.work_days,
         "worker_no": [x["id"] for x in ledger.workers(store["id"])].index(w["id"]) + 1,
     }
-    ledger.save_payslip(w["id"], f"{y:04d}-{m:02d}", data)
+    data = ledger.save_payslip(w["id"], f"{y:04d}-{m:02d}", data)
     out = ["[임금명세서 발급]", *payslip_text(store, w, data)]
     if not str(pay_date or "").strip():
         out += ["", f"임금 지급일은 가게 설정(매월 {store['payday']}일)에 따라 다음 달 날짜로 적었어요. 다르면 지급일을 알려 주세요."]
     if not deds:
-        out.append("공제 항목은 받지 않아 '없음'으로 적었어요. 세금이나 4대보험을 떼면 금액을 알려 주세요(알바랑은 공제액을 계산하지 않아요).")
+        out.append("공제 항목은 받지 않아 '없음'으로 적었어요. 세금이나 4대보험을 떼면 금액을 알려 주세요(4대보험 예상액은 \"4대보험 얼마 떼?\"로 볼 수 있고, 소득세는 계산하지 않아요).")
     if r.notes:
         out += ["", "확인할 점", *[f"- {n}" for n in r.notes]]
     out += [

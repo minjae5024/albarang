@@ -379,3 +379,141 @@ def test_no_placeholder_particles(L):
     ]
     for t in texts:
         assert "이(가)" not in t and "(으)로" not in t and "None" not in t
+
+
+# -- v1.1: 변경 이력과 검증 -------------------------------------------------------
+
+from albarang import archive, audit, summary  # noqa: E402
+
+
+def test_demo_history_is_deterministic(L, tmp_path):
+    store = L.store_by_admin(demo.DEMO_ADMIN)
+    ok, count, head, broken = L.verify(store["id"])
+    assert ok and count == 62 and broken == 0
+    other = Ledger(str(tmp_path / "other.db"))
+    demo.ensure_demo(other)
+    assert other.verify(other.store_by_admin(demo.DEMO_ADMIN)["id"])[2] == head      # 다시 채워도 같은 해시
+    slip = L.payslip(L.worker_by_invite(demo.DEMO_JUNHO)["id"], "2026-11")
+    assert slip["seal"] == head[:8] and slip["seal_seq"] == 62
+    assert f"검증값: {slip['seal']}" in service.view_payslip(L, demo.DEMO_JUNHO, "2026-11")
+
+
+def test_tampering_is_detected(L):
+    store = L.store_by_admin(demo.DEMO_ADMIN)
+    assert "결과: 통과" in audit.verify_ledger(L, demo.DEMO_MINJI)
+    L.run("UPDATE events SET detail=replace(detail, '960', '930') WHERE store_id=? AND seq=52", (store["id"],))
+    ok, count, _, broken = L.verify(store["id"])
+    assert not ok and broken == 52 and count == 51
+    assert "#52번 이력부터" in audit.verify_ledger(L, demo.DEMO_ADMIN)
+    assert "경고" in audit.verify_payslip(L, demo.DEMO_JUNHO, "2026-11")
+
+
+def test_history_views(L):
+    day = audit.view_history(L, demo.DEMO_MINJI, "", "2026-11-25")
+    assert "#52" in day and "#53" in day and "알바: 민지" in day and "사장님: 민지" in day
+    mine = audit.view_history(L, demo.DEMO_JUNHO, "2026-11")
+    assert "민지" not in mine and "임금명세서 발급" in mine
+    assert "최근 30건만" in audit.view_history(L, demo.DEMO_ADMIN)
+    only = audit.view_history(L, demo.DEMO_ADMIN, "2026-12", "", "민지")
+    assert "근무 변경 요청 3번" in only and "준호" not in only
+
+
+def test_events_follow_actions(L):
+    A, M, _ = codes(demo.practice_store(L))[:3]
+    store = L.store_by_admin(A)
+    before = len(L.events(store["id"]))
+    service.log_work(L, M, "2026-12-02", "10:00-15:30 휴게30")
+    service.log_work(L, M, "2026-12-02", "10:00-15:30 휴게30")           # 같은 내용은 이력을 늘리지 않음
+    service.accept_logs(L, A, "2026-12-02", "", "민지")
+    service.answer_change(L, A, 3, False, "민지")
+    kinds = [e["kind"] for e in L.events(store["id"])[before:]]
+    assert kinds == ["log_recorded", "log_accepted", "change_answered"]
+    assert L.verify(store["id"])[0]
+    text = audit.view_history(L, A, "", "2026-12-02", "민지")
+    assert "상대 기록을 받아들임" in text
+
+
+def test_payslip_seal_and_later_change(L):
+    A, M, _ = codes(demo.practice_store(L))[:3]
+    service.accept_logs(L, A, "", "2026-11", "민지")
+    service.accept_logs(L, A, "2026-11-25", "", "민지")
+    issued = service.issue_payslip(L, A, "2026-11", "민지")
+    seal = re.search(r"검증값: ([0-9a-f]{8})", issued).group(1)
+    ok = audit.verify_payslip(L, M, "2026-11", "", seal)
+    assert "결과: 통과" in ok and "받은 명세서의 검증값과 같아요" in ok
+    assert "달라요" in audit.verify_payslip(L, M, "2026-11", "", "deadbeef")
+    # 발급 뒤 알바가 기록을 고치면 다시 발급이 필요하다고 알려 준다
+    service.log_work(L, M, "2026-11-23", "10:00-16:30 휴게30")
+    changed = audit.verify_payslip(L, A, "2026-11", "민지")
+    assert "발급 뒤에 바뀐 이 달 기록 1건" in changed and "다시 발급이 필요해요" in changed
+    assert "명세서를 다시 발급해야" not in summary.month_close(L, A, "2026-11")      # 이견이라 미확정으로 표시
+    assert "미확정" in summary.month_close(L, A, "2026-11")
+
+
+# -- v1.1: 보관과 복원 ------------------------------------------------------------
+
+def test_export_and_import_round_trip(L, tmp_path):
+    A, M, J = codes(demo.practice_store(L))[:3]
+    service.accept_logs(L, A, "", "2026-11", "민지")
+    out = archive.export_ledger(L, A)
+    code = re.search(r"ALB1\.\S+", out).group(0)
+    with pytest.raises(UserError, match="이미 장부가"):
+        archive.import_ledger(L, code)                                    # 있는 장부는 덮어쓰지 않음
+    fresh = Ledger(str(tmp_path / "fresh.db"))
+    restored = archive.import_ledger(fresh, "  " + code[:200] + "\n" + code[200:] + " ")   # 줄바꿈·공백이 섞여도 됨
+    assert "되살렸어요" in restored and A in restored
+    assert service.calc_pay(fresh, M, "2026-11") == service.calc_pay(L, M, "2026-11")
+    assert service.review_logs(fresh, A, "2026-11", "민지") == service.review_logs(L, A, "2026-11", "민지")
+    assert service.view_payslip(fresh, J, "2026-11") == service.view_payslip(L, J, "2026-11")
+    assert service.view_week(fresh, M, "2026-12-04") == service.view_week(L, M, "2026-12-04")
+    store = fresh.store_by_admin(A)
+    assert fresh.verify(store["id"])[0] and fresh.events(store["id"])[0]["kind"] == "ledger_restored"
+    service.log_work(fresh, M, "2026-12-02", "10:00-15:30 휴게30")        # 복원 뒤에도 이어서 쓸 수 있음
+    assert fresh.verify(store["id"])[1] == 2
+
+
+def test_import_rejects_broken_code(L):
+    code = re.search(r"ALB1\.\S+", archive.export_ledger(L, demo.DEMO_ADMIN)).group(0)
+    broken = code[:50] + ("A" if code[50] != "A" else "B") + code[51:]
+    for bad in (broken, code[:-3], "ALB1.abc", "hello", ""):
+        with pytest.raises(UserError):
+            archive.import_ledger(L, bad)
+    with pytest.raises(UserError, match="관리 코드"):
+        archive.export_ledger(L, demo.DEMO_MINJI)
+
+
+# -- v1.1: 사장용 종합 ------------------------------------------------------------
+
+def test_store_summary_and_month_close(L):
+    s = summary.store_summary(L, demo.DEMO_ADMIN, "2026-11")
+    assert "합계(세전): 1,706,250원" in s and "민지: 666,750원" in s and "준호: 1,039,500원" in s
+    assert "주휴수당 302,000원" in s and "잠정(미확정 2일)" in s
+    c = summary.month_close(L, demo.DEMO_ADMIN, "2026-11")
+    assert "마감 완료 1명 / 전체 2명" in c and "확인 대기 1건, 이견 1건" in c
+    assert "1. 민지 확인 대기 1건 확인" in c and "2. 민지 2026-11-25(수) 이견" in c
+    with pytest.raises(UserError, match="관리 코드"):
+        summary.store_summary(L, demo.DEMO_MINJI, "2026-11")
+
+    A, M, _ = codes(demo.practice_store(L))[:3]
+    service.accept_logs(L, A, "", "2026-11", "민지")
+    service.accept_logs(L, M, "2026-11-25")
+    c = summary.month_close(L, A, "2026-11")
+    assert "기록 확정, 명세서 발급 전 (임금 총액 771,750원)" in c
+    service.issue_payslip(L, A, "2026-11", "민지")
+    c = summary.month_close(L, A, "2026-11")
+    assert "마감 완료 2명 / 전체 2명" in c and "남은 일이 없어요" in c
+    assert "합계(세전): 1,811,250원" in summary.store_summary(L, A, "2026-11")
+
+
+def test_estimate_deductions():
+    t = summary.estimate_deductions(779_625, "월수금 10:00-15:30 휴게30", 2026)
+    assert "= 37,032원" in t and "= 28,027원" in t and "= 3,682원" in t and "= 7,016원" in t
+    assert "근로자 부담 예상 합계: 75,757원" in t and "= 703,868원" in t
+    short = summary.estimate_deductions(450_000, "주 10시간", 2026)
+    assert short.count("대상 아님") == 4 and "예상 합계: 0원" in short
+    y27 = summary.estimate_deductions(1_000_000, "주 20시간", 2027)
+    assert "× 5% = 50,000원" in y27 and "확정되지 않아" in y27
+    with pytest.raises(UserError):
+        summary.estimate_deductions(1_000_000, "주 20시간", 2030)
+    with pytest.raises(UserError):
+        summary.estimate_deductions("많이", "주 20시간", 2026)

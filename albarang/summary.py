@@ -1,0 +1,198 @@
+"""사장용 종합: 가게 전체 인건비, 월말 마감 점검, 4대보험 예상 공제."""
+from __future__ import annotations
+
+from datetime import date
+from decimal import ROUND_DOWN, ROUND_HALF_UP, Decimal
+
+from . import core, rules, service
+from .core import UserError, fmt_date, fmt_minutes, won
+from .db import Ledger
+
+
+def _owner(ledger: Ledger, admin_code, what: str):
+    ctx = service.resolve(ledger, admin_code, need_worker=False)
+    if ctx.role != "owner":
+        raise UserError(f"{what}은 사장님의 관리 코드(G-로 시작)로만 볼 수 있어요. 알바는 자기 급여를 \"급여 계산해 줘\"로 볼 수 있어요.")
+    workers = ledger.workers(ctx.store["id"])
+    if not workers:
+        raise UserError("아직 등록된 직원이 없어요. 먼저 직원을 등록해 주세요.")
+    return ctx.store, workers
+
+
+def _counts(r: core.PayResult) -> tuple[int, int, int]:
+    pending = sum(1 for d in r.open_days if d.status == "pending")
+    dispute = sum(1 for d in r.open_days if d.status == "dispute")
+    missing = sum(1 for d in r.open_days if d.status == "none")
+    return pending, dispute, missing
+
+
+def store_summary(ledger: Ledger, admin_code, month) -> str:
+    y, m = core.parse_month(month)
+    store, workers = _owner(ledger, admin_code, "가게 전체 인건비")
+    five = bool(store["five_plus"])
+    out = [f"[가게 인건비 요약] {store['name']} · {y}년 {m}월 · {service.size_text(store)}"]
+    tot = {"min": 0, "base": 0, "holiday": 0, "over": 0, "night": 0, "total": 0}
+    open_total = 0
+    for w in workers:
+        r, _ = service.month_result(ledger, store, w, y, m)
+        pending, dispute, missing = _counts(r)
+        open_n = pending + dispute + missing
+        open_total += open_n
+        parts = [f"기본급 {won(r.base)}", f"주휴 {won(r.holiday_pay)}"]
+        if five:
+            parts.append(f"가산 {won(r.over_pay + r.night_pay)}")
+        state = "확정" if r.settled else f"잠정(미확정 {open_n}일)"
+        out.append(f"- {w['name']}: {won(r.total)} = " + " + ".join(parts)
+                   + f" · 근무 {r.work_days}일 {fmt_minutes(r.worked_min)} · {state}")
+        tot["min"] += r.worked_min
+        tot["base"] += r.base
+        tot["holiday"] += r.holiday_pay
+        tot["over"] += r.over_pay
+        tot["night"] += r.night_pay
+        tot["total"] += r.total
+    out += [
+        "",
+        f"합계(세전): {won(tot['total'])}",
+        f"- 기본급 {won(tot['base'])} · 주휴수당 {won(tot['holiday'])}"
+        + (f" · 초과·연장 가산 {won(tot['over'])} · 야간 가산 {won(tot['night'])}" if five else ""),
+        f"- 총 근무 {fmt_minutes(tot['min'])}",
+    ]
+    if tot["base"]:
+        share = (Decimal(tot["holiday"]) * 100 / Decimal(tot["total"])).quantize(Decimal("0.1"), rounding=ROUND_HALF_UP)
+        out.append(f"- 주휴수당이 인건비의 {share}%예요.")
+    if open_total:
+        out.append(f"- 확정되지 않은 날이 {open_total}일 있어 그 날은 금액에 넣지 않았어요. 확정되면 합계가 늘어날 수 있어요.")
+    out += [
+        "",
+        "확정된 근무 기록만으로 계산한 금액이에요. 세금과 4대보험 사업주 부담분은 넣지 않았어요.",
+        "",
+        "이어서 할 수 있는 말: \"이번 달 마감 점검해 줘\" · \"민지 11월 급여 자세히 보여 줘\"",
+    ]
+    return "\n".join(out)
+
+
+def month_close(ledger: Ledger, admin_code, month) -> str:
+    y, m = core.parse_month(month)
+    store, workers = _owner(ledger, admin_code, "월말 마감 점검")
+    first, last = core.month_bounds(y, m)
+    key = f"{y:04d}-{m:02d}"
+    out = [f"[월말 마감 점검] {store['name']} · {y}년 {m}월"]
+    todo: list[str] = []
+    ready = 0
+    for w in workers:
+        r, _ = service.month_result(ledger, store, w, y, m)
+        pending, dispute, missing = _counts(r)
+        slip = ledger.payslip(w["id"], key)
+        requests = [ch for ch in ledger.changes(w["id"], first, last, "pending")]
+        line = f"- {w['name']}: 확정 근무 {r.work_days}일"
+        if pending:
+            line += f", 확인 대기 {pending}건"
+        if dispute:
+            line += f", 이견 {dispute}건"
+        if missing:
+            line += f", 기록 없음 {missing}건"
+        if requests:
+            line += f", 답하지 않은 변경 요청 {len(requests)}건"
+        if r.settled and slip and slip["total"] == r.total:
+            line += f" → 마감 완료 (명세서 발급됨, 임금 총액 {won(r.total)}, 검증값 {slip.get('seal', '-')})"
+            ready += 1
+        elif r.settled and slip:
+            line += f" → 명세서를 다시 발급해야 해요 (명세서 {won(slip['total'])}, 지금 기록 {won(r.total)})"
+            todo.append(f"{w['name']} 명세서 다시 발급: \"{w['name']} {key} 임금명세서 발급해 줘\"")
+        elif r.settled:
+            line += f" → 기록 확정, 명세서 발급 전 (임금 총액 {won(r.total)})"
+            todo.append(f"{w['name']} 명세서 발급: \"{w['name']} {key} 임금명세서 발급해 줘\"")
+        else:
+            line += f" → 미확정 (잠정 {won(r.total)})"
+        out.append(line)
+        pend_days = [d for d in r.open_days if d.status == "pending"]
+        mine = [d for d in pend_days if d.owner_claim is None]
+        theirs = [d for d in pend_days if d.owner_claim is not None]
+        if mine:
+            todo.append(f"{w['name']} 확인 대기 {len(mine)}건 확인: \"{w['name']} {key} 확인 대기 기록 모두 확인할게\"")
+        if theirs:
+            todo.append(f"{w['name']}에게 확인 요청: " + ", ".join(fmt_date(d.d) for d in theirs)
+                        + " (사장님 기록만 있어요)")
+        for d in r.open_days:
+            if d.status == "dispute":
+                todo.append(f"{w['name']} {fmt_date(d.d)} 이견: 알바 {service.claim_text(d.worker_claim)} / "
+                            f"사장님 {service.claim_text(d.owner_claim)}. {w['name']}와 확인한 뒤 한쪽으로 맞추세요")
+            elif d.status == "none":
+                todo.append(f"{w['name']} {fmt_date(d.d)} 기록 없음: 근무했으면 시간을, 안 했으면 결근으로 기록하세요")
+        for ch in requests:
+            todo.append(f"{w['name']} 변경 요청 {ch['no']}번({fmt_date(date.fromisoformat(ch['day']))})에 답하기")
+    out += ["", f"마감 완료 {ready}명 / 전체 {len(workers)}명"]
+    if todo:
+        out += ["", "남은 일", *[f"{i}. {t}" for i, t in enumerate(todo, start=1)]]
+    else:
+        out += ["", "남은 일이 없어요. 이 달 마감이 끝났어요."]
+    out += [
+        "",
+        f"임금 지급일은 매월 {store['payday']}일이에요. 임금을 줄 때 임금명세서를 함께 줘야 해요.",
+        "",
+        "이어서 할 수 있는 말: \"가게 인건비 요약해 줘\" · \"장부 이력 검증해 줘\"",
+    ]
+    return "\n".join(out)
+
+
+def _floor(amount: Decimal) -> int:
+    return int(amount.quantize(Decimal(1), rounding=ROUND_DOWN))
+
+
+def estimate_deductions(monthly_pay, schedule, year: int = 0) -> str:
+    try:
+        pay = int(str(monthly_pay).replace(",", "").replace("원", "").strip())
+    except ValueError:
+        raise UserError(f"한 달 임금(세전)을 숫자로 알려 주세요. 예: 800000 (받은 값: '{monthly_pay}')") from None
+    if not 0 < pay <= 100_000_000:
+        raise UserError("한 달 임금(세전)을 원 단위 숫자로 알려 주세요.")
+    pattern, _, label = service.read_plan(schedule)
+    y = service.year_or_today(year)
+    rate = rules.insurance(y)
+    if rate is None:
+        raise UserError(f"{y}년 보험료율은 알바랑에 없어요. 2026년이나 2027년으로 물어봐 주세요.")
+    weekly = core.pattern_minutes(pattern)
+    monthly_min = Decimal(weekly) * rules.WEEKS_PER_MONTH
+    over60 = monthly_min >= rules.MONTHLY_INSURANCE_MINUTES
+    over15 = weekly >= rules.WEEKLY_HOLIDAY_MIN_MINUTES
+    hours = (monthly_min / 60).quantize(Decimal("0.1"), rounding=ROUND_HALF_UP)
+
+    pension = _floor(Decimal(pay) * rate["pension"]) if over60 else 0
+    health = _floor(Decimal(pay) * rate["health"]) if over60 else 0
+    care = _floor(Decimal(health) * rate["care_ratio"]) if over60 else 0
+    employ_on = over60 and over15
+    employ = _floor(Decimal(pay) * rate["employment"]) if employ_on else 0
+    total = pension + health + care + employ
+
+    def pct(d: Decimal) -> str:
+        return f"{(d * 100).normalize():f}%"
+
+    out = [
+        "[4대보험 예상 공제]",
+        f"조건: 한 달 임금(세전) {won(pay)} · {label} (월 소정근로 약 {hours}시간) · {y}년 요율",
+        "",
+        f"- 국민연금: " + (f"{won(pay)} × {pct(rate['pension'])} = {won(pension)}" if over60
+                        else "대상 아님 (월 소정근로 60시간 미만. 3개월 이상 일하며 본인이 원하고 사장님이 동의하면 가입 가능)"),
+        f"- 건강보험: " + (f"{won(pay)} × {pct(rate['health'])} = {won(health)}" if over60
+                        else "대상 아님 (월 소정근로 60시간 미만)"),
+        f"- 장기요양보험: " + (f"건강보험료 {won(health)} × {pct(rate['care_ratio'])} = {won(care)}" if over60
+                          else "대상 아님 (건강보험 대상이 아님)"),
+        f"- 고용보험: " + (f"{won(pay)} × {pct(rate['employment'])} = {won(employ)}" if employ_on
+                        else "대상 아님 (월 60시간 미만 또는 주 15시간 미만). 3개월 이상 계속 일하면 대상이에요"),
+        "- 산재보험: 근로자 부담 없음 (사업주가 전액 부담, 근무 시간과 관계없이 적용)",
+        "",
+        f"근로자 부담 예상 합계: {won(total)}",
+        f"예상 수령액(소득세 빼기 전): {won(pay)} − {won(total)} = {won(pay - total)}",
+        "",
+        "예상액이에요. 실제 보험료는 공단이 정한 기준소득월액·보수월액과 상·하한, 비과세 금액에 따라 달라져요.",
+        "소득세와 지방소득세는 계산하지 않았어요. 가입 여부는 각 공단에서 최종 확인하세요.",
+    ]
+    if rate["note"]:
+        out.append(rate["note"])
+    out += [
+        "근거: 국민연금법 제88조와 부칙, 국민건강보험법 시행령 제44조, 노인장기요양보험법 시행령 제4조, "
+        "고용보험 및 산업재해보상보험의 보험료징수 등에 관한 법률 시행령 제12조",
+        "",
+        "이어서 할 수 있는 말: \"임금명세서에 이 공제 금액으로 발급해 줘\"",
+    ]
+    return "\n".join(out)
