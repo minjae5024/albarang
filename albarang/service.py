@@ -1,0 +1,1197 @@
+"""도구 본체. 저장소(Ledger)를 받아 글을 돌려준다.
+
+금액·시간·판정은 모두 core의 계산 결과를 옮겨 적는다. 답 끝의 다음 제안까지 여기서 만들어,
+에이전트가 덧붙일 말이 없게 한다.
+"""
+from __future__ import annotations
+
+import re
+import sqlite3
+from dataclasses import dataclass
+from datetime import date, datetime, timedelta, timezone
+from decimal import ROUND_HALF_UP, Decimal
+
+from . import core, rules
+from .core import Day, Shift, UserError, fmt_date, fmt_minutes, won
+from .db import Ledger, claim_from, normalize_code, worker_pattern
+
+KST = timezone(timedelta(hours=9))
+
+
+def today() -> date:
+    """한국 시간 오늘. 테스트에서 바꿔 끼운다."""
+    return datetime.now(KST).date()
+
+
+DEMO_HINT = "가게가 아직 없으면 '연습용 가게 만들어 줘'라고 하거나, 사장님이 가게를 먼저 만들어 주세요."
+
+
+# ----------------------------------------------------------------------------
+# 공통
+# ----------------------------------------------------------------------------
+
+@dataclass
+class Ctx:
+    role: str                       # owner / worker
+    store: sqlite3.Row
+    worker: sqlite3.Row | None
+
+    @property
+    def me(self) -> str:
+        return "사장님" if self.role == "owner" else "알바"
+
+    @property
+    def other(self) -> str:
+        return "알바" if self.role == "owner" else "사장님"
+
+    @property
+    def me_subj(self) -> str:
+        return "사장님이" if self.role == "owner" else "알바가"
+
+    @property
+    def other_subj(self) -> str:
+        return "알바가" if self.role == "owner" else "사장님이"
+
+
+def resolve(ledger: Ledger, code, worker_name: str = "", need_worker: bool = True) -> Ctx:
+    c = normalize_code(code)
+    if not c:
+        raise UserError("코드를 알려 주세요. 사장님은 관리 코드(G-로 시작), 알바는 초대 코드(A-로 시작)예요. " + DEMO_HINT)
+    store = ledger.store_by_admin(c)
+    if store:
+        workers = ledger.workers(store["id"])
+        worker = None
+        name = (worker_name or "").strip()
+        if name:
+            exact = [w for w in workers if w["name"] == name]
+            partial = [w for w in workers if name in w["name"] or w["name"] in name]
+            found = exact or partial
+            if len(found) != 1:
+                names = ", ".join(w["name"] for w in workers) or "없음"
+                raise UserError(f"'{name}' 직원을 찾지 못했어요. 등록된 직원: {names}")
+            worker = found[0]
+        elif len(workers) == 1:
+            worker = workers[0]
+        elif need_worker:
+            if not workers:
+                raise UserError("아직 등록된 직원이 없어요. 먼저 직원을 등록해 주세요.")
+            raise UserError("어느 직원인지 이름을 알려 주세요. 등록된 직원: " + ", ".join(w["name"] for w in workers))
+        return Ctx("owner", store, worker)
+    worker = ledger.worker_by_invite(c)
+    if worker:
+        return Ctx("worker", ledger.store(worker["store_id"]), worker)
+    raise UserError(f"코드 '{c}'에 해당하는 가게나 직원을 찾지 못했어요. 코드를 다시 확인해 주세요. " + DEMO_HINT)
+
+
+def writable(ctx: Ctx) -> None:
+    if ctx.store["readonly"]:
+        raise UserError(
+            "이 가게는 읽기 전용 데모 가게라 내용을 바꿀 수 없어요. "
+            "'연습용 가게 만들어 줘'라고 하면 같은 내용이 든 가게를 새로 만들어 직접 바꿔 볼 수 있어요."
+        )
+
+
+def as_date(text: str | None) -> date | None:
+    return date.fromisoformat(text) if text else None
+
+
+def claim_text(claim) -> str:
+    if claim is None:
+        return "기록 없음"
+    if claim == "absent":
+        return "결근"
+    return claim.text()
+
+
+def size_text(store) -> str:
+    return "상시 5인 이상" if store["five_plus"] else "상시 5인 미만"
+
+
+def read_plan(text) -> tuple[dict[int, Shift], bool, str]:
+    """근무 계획 읽기. 요일·시각이 있으면 그대로, '주3일 5시간'이나 '주 15시간'이면 시간 수만 쓴다."""
+    s = str(text or "").strip()
+    m = re.search(r"주\s*(\d)\s*(?:일|회|번)[^\d]*(\d+(?:\.\d+)?)\s*시간(?:\s*(\d+)\s*분)?", s)
+    if m:
+        n = int(m.group(1))
+        minutes = round(float(m.group(2)) * 60) + int(m.group(3) or 0)
+        if not 1 <= n <= 7 or not 0 < minutes <= 1440:
+            raise UserError("근무 일수와 시간을 다시 확인해 주세요. 예: '주3일 5시간'")
+        return {i: Shift(0, minutes) for i in range(n)}, True, f"주 {n}일 × 하루 {fmt_minutes(minutes)}"
+    m = re.fullmatch(r"(?:1?\s*주(?:일)?(?:에)?)\s*(\d+(?:\.\d+)?)\s*시간(?:\s*(\d+)\s*분)?", s)
+    if m:
+        minutes = round(float(m.group(1)) * 60) + int(m.group(2) or 0)
+        if not 0 < minutes <= 7 * 1440:
+            raise UserError("주 근무 시간을 다시 확인해 주세요. 예: '주 15시간'")
+        return {0: Shift(0, minutes)}, True, f"주 {fmt_minutes(minutes)}"
+    pattern = core.parse_pattern(s)
+    return pattern, False, core.pattern_text(pattern)
+
+
+def check_wage(wage) -> int:
+    try:
+        w = int(str(wage).replace(",", "").replace("원", "").strip())
+    except ValueError:
+        raise UserError(f"시급을 숫자로 알려 주세요. 예: 10320 (받은 값: '{wage}')") from None
+    if not 1000 <= w <= 1_000_000:
+        raise UserError(f"시급 {w:,}원은 범위를 벗어났어요. 시간당 금액(원)을 알려 주세요.")
+    return w
+
+
+def year_or_today(year) -> int:
+    y = int(year or 0)
+    return y if y else today().year
+
+
+# ----------------------------------------------------------------------------
+# 장부 읽기
+# ----------------------------------------------------------------------------
+
+def accepted_changes(ledger: Ledger, worker_id: int, start: date, end: date) -> dict[date, Shift | None]:
+    out: dict[date, Shift | None] = {}
+    for ch in ledger.changes(worker_id, start, end, "accepted"):
+        out[date.fromisoformat(ch["day"])] = claim_shift(ch["shift"])
+    return out
+
+
+def claim_shift(text: str | None) -> Shift | None:
+    c = claim_from(text)
+    return c if isinstance(c, Shift) else None
+
+
+def build_days(ledger: Ledger, worker: sqlite3.Row, start: date, end: date) -> dict[date, Day]:
+    pattern = worker_pattern(worker)
+    w_start, w_end = as_date(worker["start_date"]), as_date(worker["end_date"])
+    changes = accepted_changes(ledger, worker["id"], start, end)
+    logs = {date.fromisoformat(r["day"]): r for r in ledger.logs(worker["id"], start, end)}
+    days: dict[date, Day] = {}
+    d = start
+    while d <= end:
+        employed = d >= w_start and (w_end is None or d <= w_end)
+        changed = d in changes
+        planned = None
+        if employed:
+            planned = changes[d] if changed else pattern.get(d.weekday())
+        day = Day(d, planned, "none", employed=employed, changed=changed)
+        row = logs.get(d)
+        if row:
+            wc, oc = claim_from(row["worker_claim"]), claim_from(row["owner_claim"])
+            day.worker_claim, day.owner_claim = wc, oc
+            if wc is None and oc is None:
+                day.status = "none"
+            elif wc is None or oc is None:
+                day.status = "pending"
+            elif wc == oc:
+                day.status = "absent" if wc == "absent" else "work"
+                day.actual = wc if isinstance(wc, Shift) else None
+            else:
+                day.status = "dispute"
+        days[d] = day
+        d += timedelta(days=1)
+    return days
+
+
+def month_result(ledger: Ledger, store, worker, year: int, month: int) -> tuple[core.PayResult, dict[date, Day]]:
+    start, end = core.calc_range(year, month)
+    days = build_days(ledger, worker, start, end)
+    weekly = core.pattern_minutes(worker_pattern(worker))
+    r = core.month_pay(year, month, worker["wage"], bool(store["five_plus"]), weekly, days,
+                       as_date(worker["end_date"]))
+    return r, days
+
+
+def open_day_line(day: Day) -> str:
+    if day.status == "dispute":
+        line = f"- {fmt_date(day.d)} 이견: 알바 기록 {claim_text(day.worker_claim)} / 사장님 기록 {claim_text(day.owner_claim)}"
+        return line
+    if day.status == "pending":
+        who = "알바" if day.worker_claim is not None else "사장님"
+        claim = day.worker_claim if day.worker_claim is not None else day.owner_claim
+        waiting = "사장님" if who == "알바" else "알바"
+        return f"- {fmt_date(day.d)} 확인 대기: {who} 기록 {claim_text(claim)} → {waiting} 확인 필요"
+    return f"- {fmt_date(day.d)} 기록 없음: 예정 {day.planned.text() if day.planned else '없음'}"
+
+
+def dispute_impact(day: Day, wage: int) -> str:
+    a, b = day.worker_claim, day.owner_claim
+    if isinstance(a, Shift) and isinstance(b, Shift):
+        diff = abs(a.worked - b.worked)
+        if diff == 0:
+            return "  실근로 시간은 같고 시각만 달라요."
+        return f"  차이 {fmt_minutes(diff)}, 기본급으로 {won(core.pay_for(diff, wage))} 차이예요."
+    work = a if isinstance(a, Shift) else b
+    if isinstance(work, Shift):
+        return (f"  한쪽은 근무({fmt_minutes(work.worked)}, 기본급 {won(core.pay_for(work.worked, wage))}), "
+                "한쪽은 결근으로 적었어요. 결근이면 그 주 주휴수당도 달라져요.")
+    return ""
+
+
+def pay_block(r: core.PayResult) -> list[str]:
+    lines = [f"- 기본급: {fmt_minutes(r.worked_min)} × {won(r.wage)} = {won(r.base)} (근무 {r.work_days}일)"]
+    if r.holiday_min:
+        lines.append(f"- 주휴수당: {fmt_minutes(r.holiday_min)} × {won(r.wage)} = {won(r.holiday_pay)}")
+    else:
+        lines.append("- 주휴수당: 0원")
+    if r.five_plus:
+        lines.append(f"- 초과·연장근로 가산: {fmt_minutes(r.over_min)} × {won(r.wage)} × 50% = {won(r.over_pay)}")
+        lines.append(f"- 야간근로 가산: {fmt_minutes(r.night_min)} × {won(r.wage)} × 50% = {won(r.night_pay)}")
+    lines.append(f"- 합계(세전): {won(r.total)}")
+    return lines
+
+
+def week_block(r: core.PayResult) -> list[str]:
+    lines = []
+    for w in r.weeks:
+        span = f"{w.monday.month}/{w.monday.day}~{w.sunday.month}/{w.sunday.day}"
+        if w.state == "earned":
+            lines.append(f"- {span}: 발생 {fmt_minutes(w.minutes)} ({w.reason})")
+        elif w.state == "hold":
+            lines.append(f"- {span}: 보류 ({w.reason})")
+        else:
+            lines.append(f"- {span}: 없음 ({w.reason})")
+    return lines
+
+
+# ----------------------------------------------------------------------------
+# 1. 바로 계산 (가게 없이)
+# ----------------------------------------------------------------------------
+
+def estimate_lines(e: core.Estimate, label: str) -> list[str]:
+    lines = [
+        f"- 기본급: {fmt_minutes(e.weekly_minutes)} × {won(e.wage)} = {won(e.base)}",
+    ]
+    if e.holiday_min:
+        lines.append(
+            f"- 주휴수당: {fmt_minutes(e.holiday_min)} × {won(e.wage)} = {won(e.holiday_pay)}"
+            f" (주 {fmt_minutes(e.weekly_minutes)} ÷ 40시간 × 8시간)"
+        )
+    else:
+        lines.append(f"- 주휴수당: 0원 (주 소정근로 {fmt_minutes(e.weekly_minutes)}으로 15시간 미만)")
+    if e.over_pay:
+        lines.append(f"- 연장근로 가산: {fmt_minutes(e.over_min)} × {won(e.wage)} × 50% = {won(e.over_pay)}")
+    if e.night_pay:
+        lines.append(f"- 야간근로 가산: {fmt_minutes(e.night_min)} × {won(e.wage)} × 50% = {won(e.night_pay)}")
+    lines.append(f"- 한 주 합계(세전): {won(e.weekly_total)}")
+    lines.append(f"- 한 달 환산(4.345주, 세전): {won(e.monthly_total)}")
+    return lines
+
+
+def quick_calc(hourly_wage, schedule, five_or_more: bool = False, year: int = 0) -> str:
+    wage = check_wage(hourly_wage)
+    pattern, generic, label = read_plan(schedule)
+    y = year_or_today(year)
+    e = core.estimate(wage, pattern, bool(five_or_more), y, generic)
+    out = [
+        "[바로 계산]",
+        f"조건: 시급 {won(wage)} · {label} · {'상시 5인 이상' if five_or_more else '상시 5인 미만'} 사업장 · {y}년 기준",
+        "",
+        *estimate_lines(e, label),
+    ]
+    if e.notes:
+        out += ["", "확인할 점", *[f"- {n}" for n in e.notes]]
+    out += [
+        "",
+        "근거: 근로기준법 제55조(주휴), 제56조(가산), 제54조(휴게), 최저임금법",
+        "세금과 4대보험을 빼기 전 금액이에요. 주휴수당은 그 주 소정근로일을 개근했을 때 생겨요.",
+        "",
+        "이어서 할 수 있는 말: \"주 14시간으로 줄이면 어떻게 돼?\" · \"우리 가게 장부 만들어 줘\" · \"주휴수당 근거 알려 줘\"",
+    ]
+    return "\n".join(out)
+
+
+def compare_plans(hourly_wage, schedule_a, schedule_b, five_or_more: bool = False, year: int = 0) -> str:
+    wage = check_wage(hourly_wage)
+    y = year_or_today(year)
+    pa, ga, la = read_plan(schedule_a)
+    pb, gb, lb = read_plan(schedule_b)
+    ea = core.estimate(wage, pa, bool(five_or_more), y, ga)
+    eb = core.estimate(wage, pb, bool(five_or_more), y, gb)
+    diff_w, diff_m = eb.weekly_total - ea.weekly_total, eb.monthly_total - ea.monthly_total
+
+    def signed(n: int) -> str:
+        return ("+" if n > 0 else "") + won(n)
+
+    out = [
+        "[근무 계획 비교]",
+        f"조건: 시급 {won(wage)} · {'상시 5인 이상' if five_or_more else '상시 5인 미만'} 사업장 · {y}년 기준",
+        "",
+        f"A안: {la}",
+        *estimate_lines(ea, la),
+        "",
+        f"B안: {lb}",
+        *estimate_lines(eb, lb),
+        "",
+        "차이(B안 − A안)",
+        f"- 한 주: {signed(diff_w)}",
+        f"- 한 달 환산: {signed(diff_m)}",
+    ]
+    ha, hb = bool(ea.holiday_min), bool(eb.holiday_min)
+    if ha != hb:
+        lost = "B안" if ha else "A안"
+        out.append(
+            f"- {lost}은 주 15시간 미만이라 주휴수당이 생기지 않아요. 주 15시간 미만이면 퇴직금과 연차 유급휴가도 적용되지 않아요."
+        )
+    notes = [f"A안: {n}" for n in ea.notes] + [f"B안: {n}" for n in eb.notes]
+    if notes:
+        out += ["", "확인할 점", *[f"- {n}" for n in notes]]
+    out += [
+        "",
+        "근거: 근로기준법 제18조 제3항, 제55조, 제56조",
+        "같은 숫자를 사장님은 인건비로, 알바는 받을 돈으로 보면 돼요. 세금과 4대보험을 빼기 전 금액이에요.",
+        "",
+        "이어서 할 수 있는 말: \"이 조건이면 주휴·퇴직금 대상이야?\" · \"우리 가게 장부 만들어 줘\"",
+    ]
+    return "\n".join(out)
+
+
+def check_eligibility(schedule, five_or_more: bool = False) -> str:
+    pattern, generic, label = read_plan(schedule)
+    weekly = core.pattern_minutes(pattern)
+    over15 = weekly >= rules.WEEKLY_HOLIDAY_MIN_MINUTES
+    five = bool(five_or_more)
+    yes, no = "대상", "대상 아님"
+    monthly = Decimal(weekly) * rules.WEEKS_PER_MONTH / 60
+    over60 = monthly >= 60
+    monthly_hours = monthly.quantize(Decimal("0.1"), rounding=ROUND_HALF_UP)
+    out = [
+        "[적용 대상 판정]",
+        f"조건: {label} (주 소정근로 {fmt_minutes(weekly)}) · {'상시 5인 이상' if five else '상시 5인 미만'} 사업장",
+        "",
+        f"- 주휴수당: {yes if over15 else no} ({'주 15시간 이상, 그 주 소정근로일을 개근하면 발생' if over15 else '주 15시간 미만'})",
+        f"- 퇴직금: {'1년 이상 일하면 ' + yes if over15 else no + ' (주 15시간 미만)'}",
+        f"- 연장·야간 가산수당: {yes if five else no + ' (상시 5인 미만 사업장)'}",
+        f"- 연차 유급휴가: {yes if (five and over15) else no + (' (상시 5인 미만 사업장)' if not five else ' (주 15시간 미만)')}",
+        "- 최저임금, 휴게시간, 근로계약서 서면 교부, 임금명세서 교부: 근무 시간·사업장 규모와 관계없이 적용",
+        "- 산재보험: 근무 시간과 관계없이 적용 (보험료는 사업주 부담)",
+        f"- 고용보험: {('원칙적으로 ' + yes) if over60 and over15 else no + ' (월 60시간 미만 또는 주 15시간 미만). 다만 3개월 이상 계속 일하면 ' + yes}"
+        ". 2027년 1월 1일부터는 기준이 근로시간에서 보수로 바뀌어요.",
+        f"- 건강보험(직장가입자): {('원칙적으로 ' + yes + ' (1개월 이상 고용)') if over60 else no + ' (월 소정근로 60시간 미만)'}",
+        f"- 국민연금(사업장가입자): {('원칙적으로 ' + yes + ' (18세 이상 60세 미만)') if over60 else no + ' (월 소정근로 60시간 미만). 다만 3개월 이상 계속 일하면서 본인이 원하고 사장님이 동의하거나, 월 소득이 고시 금액 이상이면 ' + yes}",
+        f"  (월 소정근로는 주 {fmt_minutes(weekly)} × 4.345주 = 약 {monthly_hours}시간으로 봤어요. 보험 가입 여부는 각 공단에서 최종 확인하세요.)",
+        "",
+        "근거: 근로기준법 제11조·제18조 제3항·제55조·제56조·제60조, 근로자퇴직급여 보장법 제4조, "
+        "고용보험법 제10조, 국민건강보험법 시행령 제9조, 국민연금법 시행령 제2조",
+        "4주를 평균한 주 소정근로시간으로 판단해요. 여기서는 알려 준 한 주 시간을 그대로 썼어요.",
+        "",
+        "이어서 할 수 있는 말: \"이 조건으로 주급 계산해 줘\" · \"퇴직금 근거 알려 줘\"",
+    ]
+    return "\n".join(out)
+
+
+def show_basis(topic: str = "") -> str:
+    key = rules.find_basis(topic)
+    if not key:
+        names = ", ".join(v[0] for v in rules.BASIS.values())
+        return "\n".join([
+            "[근거 안내]",
+            f"볼 수 있는 주제: {names}",
+            "",
+            "이어서 할 수 있는 말: \"주휴수당 근거 알려 줘\" · \"알바랑이 하지 않는 일 알려 줘\"",
+        ])
+    title, lines, law = rules.BASIS[key]
+    return "\n".join([f"[근거 안내] {title}", *[f"- {line}" for line in lines], "", f"근거: {law}"])
+
+
+def calc_severance(hourly_wage, schedule, start_date, last_date) -> str:
+    wage = check_wage(hourly_wage)
+    pattern, generic, label = read_plan(schedule)
+    start, last = core.parse_date(start_date, "입사일"), core.parse_date(last_date, "마지막 근무일")
+    s = core.severance(wage, pattern, start, last)
+    weekly = core.pattern_minutes(pattern)
+    out = [
+        "[퇴직금 예상]",
+        f"조건: 시급 {won(wage)} · {label} · {start.isoformat()} 입사 · {last.isoformat()} 마지막 근무 (계속근로 {s.days}일)",
+        "",
+    ]
+    if s.eligible:
+        weekly_pay = core.pay_for(weekly + core.holiday_minutes(weekly), wage)
+        out += [
+            f"- 대상 여부: 대상 ({s.reason})",
+            f"- 1일 평균임금(계약 기준): 주급 {won(weekly_pay)}(주휴 포함) ÷ 7일 = {won(s.daily_avg)}",
+            f"- 예상 퇴직금: 1일 평균임금 × 30일 × {s.days}일 ÷ 365일 = {won(s.amount)}",
+        ]
+        out.append(f"- 지급 기한: {fmt_date(s.due)}까지 (마지막 근무일부터 14일로 계산, 남은 임금도 같아요)")
+    else:
+        out.append(f"- 대상 여부: 대상 아님 ({s.reason})")
+        out.append(f"- 남은 임금 지급 기한: {fmt_date(s.due)}까지 (마지막 근무일부터 14일로 계산)")
+    out += [
+        "",
+        "계약 조건으로 계산한 예상액이에요. 실제 퇴직금은 퇴직 전 3개월 동안 받은 임금 총액으로 계산한 평균임금으로 정해져요.",
+        "근거: 근로자퇴직급여 보장법 제4조·제8조·제9조, 근로기준법 제36조. 상시 5인 미만 사업장에도 적용돼요.",
+    ]
+    return "\n".join(out)
+
+
+# ----------------------------------------------------------------------------
+# 2. 가게와 직원
+# ----------------------------------------------------------------------------
+
+def create_store(ledger: Ledger, store_name, five_or_more: bool = False, payday: int = 10) -> str:
+    name = str(store_name or "").strip()
+    if not 1 <= len(name) <= 30:
+        raise UserError("가게 이름을 1~30자로 알려 주세요.")
+    pd = int(payday or 10)
+    if not 1 <= pd <= 31:
+        raise UserError("임금 지급일은 1~31 사이 날짜로 알려 주세요.")
+    store = ledger.create_store(name, bool(five_or_more), pd)
+    return "\n".join([
+        f"[가게 만들기] '{name}' 장부를 만들었어요.",
+        f"- 관리 코드(사장님용): {store['admin_code']}",
+        f"- 규모: {size_text(store)} 사업장",
+        f"- 임금 지급일: 매월 {pd}일",
+        "",
+        "관리 코드는 사장님만 보관하세요. 이 코드를 말하면 사장님 화면으로 볼 수 있어요.",
+        "주민등록번호, 계좌번호, 연락처는 받지 않아요.",
+        "",
+        "이어서 할 수 있는 말: \"직원 등록해 줘. 민지, 시급 10,500원, 월수금 10:00-15:30 휴게30, 2026-12-01부터\"",
+    ])
+
+
+def worker_summary(store, worker) -> list[str]:
+    pattern = worker_pattern(worker)
+    weekly = core.pattern_minutes(pattern)
+    hol = core.holiday_minutes(weekly)
+    period = worker["start_date"] + " ~ " + (worker["end_date"] or "기간을 정하지 않음")
+    lines = [
+        f"- 이름: {worker['name']}",
+        f"- 시급: {won(worker['wage'])}",
+        f"- 근무: {core.pattern_text(pattern)}",
+        f"- 주 소정근로: {fmt_minutes(weekly)}",
+        f"- 계약 기간: {period}",
+    ]
+    if worker["duty"]:
+        lines.append(f"- 업무: {worker['duty']}")
+    if hol:
+        lines.append(
+            f"- 주휴수당: 대상. 소정근로일을 개근한 주마다 {fmt_minutes(hol)} × {won(worker['wage'])} = "
+            f"{won(core.pay_for(hol, worker['wage']))}"
+        )
+    else:
+        lines.append("- 주휴수당: 대상 아님 (주 15시간 미만)")
+    lines.append(
+        "- 연장·야간 가산: " + ("대상 (상시 5인 이상)" if store["five_plus"] else "대상 아님 (상시 5인 미만)")
+    )
+    e = core.estimate(worker["wage"], pattern, bool(store["five_plus"]), as_date(worker["start_date"]).year)
+    lines.append(f"- 개근 시 한 주 예상(세전): {won(e.weekly_total)}")
+    return lines
+
+
+def contract_notes(store, worker) -> list[str]:
+    pattern = worker_pattern(worker)
+    notes = []
+    start = as_date(worker["start_date"])
+    w = core.wage_issue(worker["wage"], start.year)
+    if w:
+        notes.append(w)
+    for d, sh in pattern.items():
+        b = core.break_issue(sh)
+        if b:
+            notes.append(f"{core.WEEKDAYS[d]}요일 {b}")
+        if sh.worked > 480:
+            notes.append(f"{core.WEEKDAYS[d]}요일 실근로 {fmt_minutes(sh.worked)}: 하루 8시간을 넘는 부분은 연장근로예요.")
+    if core.pattern_minutes(pattern) > 2400:
+        notes.append("주 40시간을 넘는 부분은 연장근로예요.")
+    return notes
+
+
+def add_worker(ledger: Ledger, admin_code, name, hourly_wage, schedule, start_date,
+               end_date: str = "", duty: str = "") -> str:
+    ctx = resolve(ledger, admin_code, need_worker=False)
+    if ctx.role != "owner":
+        raise UserError("직원 등록은 사장님의 관리 코드(G-로 시작)로만 할 수 있어요.")
+    writable(ctx)
+    nm = str(name or "").strip()
+    if not 1 <= len(nm) <= 20:
+        raise UserError("직원 이름(별칭 가능)을 1~20자로 알려 주세요.")
+    wage = check_wage(hourly_wage)
+    pattern = core.parse_pattern(schedule)
+    start = core.parse_date(start_date, "근무 시작일")
+    end = core.parse_date(end_date, "계약 종료일") if str(end_date or "").strip() else None
+    if end and end < start:
+        raise UserError("계약 종료일이 시작일보다 빨라요.")
+    if len(ledger.workers(ctx.store["id"])) >= 30:
+        raise UserError("한 가게에 직원은 30명까지 등록할 수 있어요.")
+    worker = ledger.add_worker(ctx.store["id"], nm, wage, pattern, start, end, str(duty or "").strip()[:50])
+    notes = contract_notes(ctx.store, worker)
+    out = [
+        f"[직원 등록] '{ctx.store['name']}'에 {nm} 님을 등록했어요.",
+        f"- 초대 코드({nm} 님용): {worker['invite_code']}",
+        "",
+        "등록한 근무 조건",
+        *worker_summary(ctx.store, worker),
+    ]
+    if notes:
+        out += ["", "확인할 점", *[f"- {n}" for n in notes]]
+    out += [
+        "",
+        f"{nm} 님에게 보낼 말(카톡에 붙여 넣으세요)",
+        f"\"{nm} 님, '{ctx.store['name']}' 근무 장부 초대 코드는 {worker['invite_code']}예요. "
+        "알바랑 에이전트에 이 코드를 말하면 근무 조건을 확인하고 근무 기록을 같이 남길 수 있어요.\"",
+        "",
+        "근로계약서는 서면으로 써서 한 부씩 나눠 가져야 해요.",
+        "이어서 할 수 있는 말: \"근로계약서 초안 만들어 줘\" · \"가게 현황 보여 줘\"",
+    ]
+    return "\n".join(out)
+
+
+def my_page(ledger: Ledger, code) -> str:
+    ctx = resolve(ledger, code, need_worker=False)
+    store = ctx.store
+    if ctx.role == "owner":
+        workers = ledger.workers(store["id"])
+        out = [
+            f"[사장님 화면] {store['name']}" + (" (읽기 전용 데모)" if store["readonly"] else ""),
+            f"- 규모: {size_text(store)} 사업장 · 임금 지급일: 매월 {store['payday']}일",
+            f"- 직원 {len(workers)}명",
+        ]
+        todo = []
+        for w in workers:
+            pattern = worker_pattern(w)
+            state = "조건 확인함" if w["confirmed"] else "조건 확인 전"
+            out.append(f"  · {w['name']}: 시급 {won(w['wage'])}, {core.pattern_text(pattern)} "
+                       f"/ 초대 코드 {w['invite_code']} / {state}")
+            todo += pending_items(ledger, w, "owner")
+        out += ["", "지금 챙길 일"] + (todo or ["- 없어요."])
+        out += ["", "이어서 할 수 있는 말: \"11월 근무 기록 보여 줘\" · \"민지 11월 급여 계산해 줘\" · \"직원 등록해 줘\""]
+        return "\n".join(out)
+    w = ctx.worker
+    out = [
+        f"[알바 화면] {store['name']}의 {w['name']} 님" + (" (읽기 전용 데모)" if store["readonly"] else ""),
+        f"- 가게 규모: {size_text(store)} 사업장 · 임금 지급일: 매월 {store['payday']}일",
+        "",
+        "사장님이 등록한 근무 조건",
+        *worker_summary(store, w),
+        "",
+        "근무 조건 확인: " + ("확인했어요." if w["confirmed"] else "아직 확인하지 않았어요. 맞으면 \"조건 확인했어\"라고 말해 주세요."),
+        "",
+        "알아 둘 권리",
+        "- 근로계약서를 서면으로 받아야 해요.",
+        "- 임금을 받을 때 임금명세서를 받아야 해요.",
+        "- 4시간 일하면 30분, 8시간 일하면 1시간 이상 쉬는 시간이 있어야 해요.",
+    ]
+    todo = pending_items(ledger, w, "worker")
+    out += ["", "지금 챙길 일"] + (todo or ["- 없어요."])
+    out += ["", "이어서 할 수 있는 말: \"오늘 10:00-15:30 일했어, 휴게 30분\" · \"11월 급여 계산해 줘\" · \"다음 주 금요일 쉬고 싶어\""]
+    return "\n".join(out)
+
+
+def pending_items(ledger: Ledger, worker, side: str) -> list[str]:
+    """side가 처리해야 할 일."""
+    items = []
+    name = worker["name"]
+    for ch in ledger.changes(worker["id"], status="pending"):
+        if ch["proposer"] != side:
+            what = claim_text(claim_shift(ch["shift"])) if ch["shift"] else "휴무"
+            items.append(f"- {name} 근무 변경 요청 {ch['no']}번: {fmt_date(date.fromisoformat(ch['day']))} → {what} (답할 차례)")
+    mine = "owner_claim" if side == "owner" else "worker_claim"
+    theirs = "worker_claim" if side == "owner" else "owner_claim"
+    waiting, disputes = [], []
+    for row in ledger.q("SELECT * FROM logs WHERE worker_id=? ORDER BY day", (worker["id"],)):
+        a, b = claim_from(row[mine]), claim_from(row[theirs])
+        d = date.fromisoformat(row["day"])
+        if a is None and b is not None:
+            waiting.append(fmt_date(d))
+        elif a is not None and b is not None and a != b:
+            disputes.append(fmt_date(d))
+    if waiting:
+        items.append(f"- {name} 근무 기록 확인 대기 {len(waiting)}건: " + ", ".join(waiting))
+    if disputes:
+        items.append(f"- {name} 근무 기록 이견 {len(disputes)}건: " + ", ".join(disputes))
+    if side == "worker" and not worker["confirmed"]:
+        items.append("- 근무 조건 확인")
+    return items
+
+
+def confirm_contract(ledger: Ledger, invite_code) -> str:
+    ctx = resolve(ledger, invite_code)
+    if ctx.role != "worker":
+        raise UserError("근무 조건 확인은 알바의 초대 코드(A-로 시작)로 해요.")
+    w = ctx.worker
+    if w["confirmed"]:
+        return "\n".join([f"[근무 조건 확인] {w['name']} 님은 이미 조건을 확인했어요.", "", *worker_summary(ctx.store, w)])
+    writable(ctx)
+    ledger.set_confirmed(w["id"])
+    return "\n".join([
+        f"[근무 조건 확인] {w['name']} 님이 아래 조건을 확인했어요. 사장님 화면에도 '조건 확인함'으로 보여요.",
+        "",
+        *worker_summary(ctx.store, w),
+        "",
+        "조건이 실제와 다르면 확인하지 말고 사장님께 고쳐 달라고 말해 주세요. 근로계약서는 서면으로 받아야 해요.",
+        "이어서 할 수 있는 말: \"오늘 10:00-15:30 일했어, 휴게 30분\" · \"이번 주 근무표 보여 줘\"",
+    ])
+
+
+def draft_contract(ledger: Ledger, code, worker: str = "") -> str:
+    ctx = resolve(ledger, code, worker)
+    store, w = ctx.store, ctx.worker
+    pattern = worker_pattern(w)
+    weekly = core.pattern_minutes(pattern)
+    hol = core.holiday_minutes(weekly)
+    five = bool(store["five_plus"])
+    out = [
+        "[근로계약서 초안] 단시간 근로자용",
+        "아래 글을 옮겨 적고 빈칸을 채운 뒤, 서명해서 한 부씩 나눠 가지세요.",
+        "",
+        f"{store['name']}(대표: ________, 이하 '사업주')와 {w['name']}(이하 '근로자')는 다음과 같이 근로계약을 맺는다.",
+        "",
+        f"1. 근로계약기간: {w['start_date']}부터 " + (f"{w['end_date']}까지" if w["end_date"] else "기간을 정하지 않음"),
+        "2. 근무 장소: ________",
+        f"3. 업무 내용: {w['duty'] or '________'}",
+        "4. 근로일과 근로일별 근로시간",
+    ]
+    for d, sh in pattern.items():
+        out.append(f"   - {core.WEEKDAYS[d]}요일: {core.fmt_clock(sh.start)}~{core.fmt_clock(sh.end)}, "
+                   f"휴게 {fmt_minutes(sh.brk) if sh.brk else '없음'}, 실근로 {fmt_minutes(sh.worked)}")
+    out += [
+        f"   - 주 소정근로시간: {fmt_minutes(weekly)}",
+        "5. 휴일: 주휴일 매주 ___요일" + (" (그 주 소정근로일을 개근하면 유급)" if hol else " (주 15시간 미만으로 유급 주휴 적용 제외)"),
+        "6. 임금",
+        f"   - 시급: {won(w['wage'])}",
+        "   - 주휴수당: " + (f"소정근로일을 개근한 주마다 주휴시간 {fmt_minutes(hol)}의 임금({won(core.pay_for(hol, w['wage']))})" if hol
+                         else "해당 없음(주 15시간 미만)"),
+        "   - 가산수당: " + ("연장·야간·휴일근로와 소정근로시간을 넘는 근로에 통상임금의 50% 가산" if five
+                         else "상시 5인 미만 사업장으로 가산수당 규정 적용 제외"),
+        f"   - 임금 지급일: 매월 {store['payday']}일 (휴일이면 그 전날)",
+        "   - 지급 방법: 근로자 명의 계좌로 입금",
+        "7. 연차 유급휴가: " + ("근로기준법에서 정한 대로 줌(단시간 근로자는 근로시간에 비례)" if (five and hol)
+                           else "해당 없음(" + ("상시 5인 미만 사업장" if not five else "주 15시간 미만") + ")"),
+        "8. 사회보험 적용: □ 고용보험 □ 산재보험 □ 국민연금 □ 건강보험 (해당하는 것에 표시)",
+        "9. 근로계약서 교부: 사업주는 이 계약서를 근로자에게 한 부 준다.",
+        "10. 그 밖의 사항은 근로기준법 등 노동 관계 법령에 따른다.",
+        "",
+        "____년 __월 __일",
+        f"사업주: {store['name']} 대표 ________ (서명)   주소: ________   연락처: ________",
+        f"근로자: {w['name']} (서명)   주소: ________   연락처: ________",
+    ]
+    notes = contract_notes(store, w)
+    if notes:
+        out += ["", "서명 전에 확인할 점", *[f"- {n}" for n in notes]]
+    out += [
+        "",
+        "근거: 근로기준법 제17조, 기간제 및 단시간근로자 보호 등에 관한 법률 제17조",
+        "주소와 연락처는 종이에 직접 적으세요. 알바랑은 그 정보를 받지 않아요.",
+    ]
+    return "\n".join(out)
+
+
+# ----------------------------------------------------------------------------
+# 3. 근무표와 변경
+# ----------------------------------------------------------------------------
+
+def view_week(ledger: Ledger, code, date_text: str = "", worker: str = "") -> str:
+    ctx = resolve(ledger, code, worker)
+    w, store = ctx.worker, ctx.store
+    base = core.parse_date(date_text) if str(date_text or "").strip() else today()
+    monday, sunday = core.week_bounds(base)
+    days = build_days(ledger, w, monday, sunday)
+    core.mark_overtime(days)
+    pending = {}
+    for ch in ledger.changes(w["id"], monday, sunday, "pending"):
+        pending.setdefault(date.fromisoformat(ch["day"]), []).append(ch)
+    out = [
+        f"[주간 근무표] {store['name']} · {w['name']} · {monday.isoformat()}(월) ~ {sunday.isoformat()}(일)",
+    ]
+    planned_min = 0
+    for d in sorted(days):
+        day = days[d]
+        if not day.employed:
+            line = f"- {fmt_date(d)}: 계약 기간 밖"
+        elif day.planned:
+            planned_min += day.planned.worked
+            line = f"- {fmt_date(d)}: 예정 {day.planned.text()}" + (" [합의한 변경]" if day.changed else "")
+        else:
+            line = f"- {fmt_date(d)}: 쉬는 날" + (" [합의한 변경]" if day.changed else "")
+        if day.status == "work":
+            line += f" / 확정 근무 {day.actual.text()}"
+            if day.over:
+                line += f" (예정보다 {fmt_minutes(day.over)} 더 근무)"
+        elif day.status == "absent":
+            line += " / 확정 결근"
+        elif day.status == "pending":
+            who = "알바" if day.worker_claim is not None else "사장님"
+            line += f" / {who} 기록 {claim_text(day.worker_claim if who == '알바' else day.owner_claim)} (상대 확인 대기)"
+        elif day.status == "dispute":
+            line += f" / 이견: 알바 {claim_text(day.worker_claim)} vs 사장님 {claim_text(day.owner_claim)}"
+        for ch in pending.get(d, []):
+            what = claim_text(claim_shift(ch["shift"])) if ch["shift"] else "휴무"
+            who = "사장님" if ch["proposer"] == "owner" else "알바"
+            line += f" / 변경 요청 {ch['no']}번({who}): {what}"
+        out.append(line)
+    weekly = core.pattern_minutes(worker_pattern(w))
+    hol = core.holiday_minutes(weekly)
+    expect = core.pay_for(planned_min, w["wage"]) + (core.pay_for(hol, w["wage"]) if hol and planned_min else 0)
+    out += [
+        "",
+        f"이 주 예정 근로 {fmt_minutes(planned_min)}, 예정대로 개근하면 "
+        f"기본급 {won(core.pay_for(planned_min, w['wage']))}"
+        + (f" + 주휴수당 {won(core.pay_for(hol, w['wage']))}" if hol and planned_min else "")
+        + f" = {won(expect)} (세전, 가산 제외)",
+        "",
+        "이어서 할 수 있는 말: \"수요일 10:00-15:30 일했어, 휴게 30분\" · \"금요일 쉬고 싶어\" · \"변경 요청 1번 수락할게\"",
+    ]
+    return "\n".join(out)
+
+
+def propose_change(ledger: Ledger, code, date_text, change, worker: str = "", reason: str = "") -> str:
+    ctx = resolve(ledger, code, worker)
+    writable(ctx)
+    w = ctx.worker
+    d = core.parse_date(date_text)
+    ch_text = str(change or "").strip()
+    off = ch_text.replace(" ", "") in ("휴무", "쉼", "쉬는날", "휴일", "없음", "취소", "off", "OFF")
+    shift = None if off else core.parse_shift(ch_text)
+    day = build_days(ledger, w, d, d)[d]
+    if not day.employed:
+        raise UserError(f"{fmt_date(d)}은 계약 기간({w['start_date']} ~ {w['end_date'] or '정함 없음'}) 밖이에요.")
+    if day.planned == shift:
+        return f"[근무 변경] {fmt_date(d)}은 이미 {'쉬는 날' if shift is None else shift.text()}이에요. 바꿀 것이 없어요."
+    for ch in ledger.changes(w["id"], d, d, "pending"):
+        if claim_shift(ch["shift"]) == shift and ch["proposer"] == ctx.role:
+            return f"[근무 변경] 같은 요청이 이미 {ch['no']}번으로 올라가 있어요. {ctx.other_subj} 답할 차례예요."
+    ch = ledger.add_change(w["id"], d, shift, ctx.role, str(reason or "").strip()[:100])
+    before = day.planned.worked if day.planned else 0
+    after = shift.worked if shift else 0
+    diff = after - before
+    out = [
+        f"[근무 변경 요청 {ch['no']}번] {w['name']} · {fmt_date(d)}",
+        f"- 지금: {day.planned.text() if day.planned else '쉬는 날'}",
+        f"- 바꾸면: {shift.text() if shift else '휴무(쉬는 날)'}",
+    ]
+    if ch["reason"]:
+        out.append(f"- 사유: {ch['reason']}")
+    if diff:
+        out.append(f"- 그날 예정 근로 {'+' if diff > 0 else '-'}{fmt_minutes(abs(diff))}, 기본급으로 "
+                   f"{'+' if diff > 0 else '-'}{won(core.pay_for(abs(diff), w['wage']))}")
+    if shift:
+        b = core.break_issue(shift)
+        if b:
+            out.append(f"- 확인할 점: {b}")
+    out += [
+        "",
+        f"{ctx.other_subj} 수락해야 확정돼요. 미리 합의한 변경은 소정근로로 보고, 쉬기로 합의한 날은 결근이 아니에요.",
+        f"{ctx.other}에게 보낼 말: \"{fmt_date(d)} 근무 변경을 요청했어요({'휴무' if shift is None else shift.text()}). "
+        f"알바랑에서 변경 요청 {ch['no']}번을 확인해 주세요.\"",
+    ]
+    return "\n".join(out)
+
+
+def answer_change(ledger: Ledger, code, number, accept: bool = True, worker: str = "") -> str:
+    ctx = resolve(ledger, code, worker)
+    writable(ctx)
+    w = ctx.worker
+    try:
+        no = int(re.sub(r"\D", "", str(number)))
+    except ValueError:
+        raise UserError("변경 요청 번호를 숫자로 알려 주세요.") from None
+    ch = ledger.change(w["id"], no)
+    if not ch:
+        raise UserError(f"{w['name']} 님의 변경 요청 {no}번을 찾지 못했어요.")
+    d = date.fromisoformat(ch["day"])
+    what = claim_text(claim_shift(ch["shift"])) if ch["shift"] else "휴무(쉬는 날)"
+    if ch["status"] != "pending":
+        state = "수락" if ch["status"] == "accepted" else "거절"
+        return f"[근무 변경] 요청 {no}번({fmt_date(d)} → {what})은 이미 {state}된 요청이에요."
+    if ch["proposer"] == ctx.role:
+        raise UserError(f"요청 {no}번은 {ctx.me_subj} 올린 요청이라 {ctx.other_subj} 답해야 해요.")
+    if accept:
+        ledger.set_change_status(ch["id"], "accepted")
+        for other in ledger.changes(w["id"], d, d, "pending"):
+            if other["id"] != ch["id"]:
+                ledger.set_change_status(other["id"], "rejected")
+        return "\n".join([
+            f"[근무 변경 확정] {w['name']} · {fmt_date(d)} → {what}",
+            "양쪽이 합의한 변경이라 이 날의 소정근로로 계산해요." if ch["shift"]
+            else "양쪽이 합의한 휴무라 결근이 아니에요. 그 주의 나머지 소정근로일을 개근하면 주휴수당은 그대로 생겨요.",
+            "",
+            "이어서 할 수 있는 말: \"그 주 근무표 보여 줘\"",
+        ])
+    ledger.set_change_status(ch["id"], "rejected")
+    return f"[근무 변경 거절] {w['name']} · {fmt_date(d)} → {what} 요청을 거절했어요. 근무표는 그대로예요."
+
+
+# ----------------------------------------------------------------------------
+# 4. 근무 기록
+# ----------------------------------------------------------------------------
+
+def log_work(ledger: Ledger, code, date_text, time_text, worker: str = "") -> str:
+    ctx = resolve(ledger, code, worker)
+    writable(ctx)
+    w = ctx.worker
+    d = core.parse_date(date_text)
+    if d > today():
+        raise UserError(f"{fmt_date(d)}은 아직 오지 않은 날이에요. 근무한 뒤에 기록해 주세요. 미리 바꿀 근무는 '근무 변경 요청'으로 해요.")
+    t = str(time_text or "").strip()
+    claim: Shift | str = "absent" if t.replace(" ", "") in ("결근", "안나옴", "무단결근", "안나감") else core.parse_shift(t)
+    day = build_days(ledger, w, d, d)[d]
+    if not day.employed:
+        raise UserError(f"{fmt_date(d)}은 계약 기간({w['start_date']} ~ {w['end_date'] or '정함 없음'}) 밖이에요.")
+    mine_before = day.owner_claim if ctx.role == "owner" else day.worker_claim
+    theirs = day.worker_claim if ctx.role == "owner" else day.owner_claim
+    ledger.set_claim(w["id"], d, ctx.role, claim)
+    out = [f"[근무 기록] {w['name']} · {fmt_date(d)}"]
+    if mine_before == claim:
+        out.append(f"- {ctx.me} 기록: {claim_text(claim)} (이미 같은 내용으로 남아 있어요)")
+    elif mine_before is not None:
+        out.append(f"- {ctx.me} 기록을 고쳤어요: {claim_text(mine_before)} → {claim_text(claim)}")
+    else:
+        out.append(f"- {ctx.me} 기록: {claim_text(claim)}")
+    out.append(f"- 예정: {day.planned.text() if day.planned else '쉬는 날'}" + (" [합의한 변경]" if day.changed else ""))
+    if isinstance(claim, Shift):
+        planned = day.planned.worked if day.planned else 0
+        diff = claim.worked - planned
+        if diff > 0:
+            out.append(f"- 예정보다 {fmt_minutes(diff)} 더 일했어요."
+                       + (" 상시 5인 이상 사업장이라 초과근로 가산 50%가 붙어요." if ctx.store["five_plus"] else ""))
+        elif diff < 0:
+            out.append(f"- 예정보다 {fmt_minutes(-diff)} 덜 일했어요.")
+        b = core.break_issue(claim)
+        if b:
+            out.append(f"- 확인할 점: {b}")
+    elif day.planned:
+        out.append("- 소정근로일 결근으로 확정되면 그 주 주휴수당이 생기지 않아요.")
+    out.append("")
+    if theirs is None:
+        out.append(f"상태: {ctx.other} 확인 대기. {ctx.other_subj} 같은 내용으로 확인하면 확정돼요.")
+    elif theirs == claim:
+        out.append("상태: 확정. 양쪽 기록이 같아요.")
+    else:
+        tmp = Day(d, day.planned, "dispute",
+                  worker_claim=claim if ctx.role == "worker" else theirs,
+                  owner_claim=claim if ctx.role == "owner" else theirs)
+        out.append(f"상태: 이견. {ctx.other} 기록은 {claim_text(theirs)}예요.")
+        impact = dispute_impact(tmp, w["wage"]).strip()
+        if impact:
+            out.append(impact)
+        out.append("누가 맞는지는 알바랑이 정하지 않아요. 서로 확인한 뒤 한쪽이 상대 기록을 받아들이거나 기록을 고치면 확정돼요.")
+    out += ["", "이어서 할 수 있는 말: \"이번 달 근무 기록 보여 줘\" · \"그날 기록 상대 걸로 맞출게\""]
+    return "\n".join(out)
+
+
+def review_logs(ledger: Ledger, code, month, worker: str = "") -> str:
+    y, m = core.parse_month(month)
+    ctx = resolve(ledger, code, worker, need_worker=False)
+    if ctx.worker is None:
+        workers = ledger.workers(ctx.store["id"])
+        if not workers:
+            raise UserError("아직 등록된 직원이 없어요. 먼저 직원을 등록해 주세요.")
+        out = [f"[근무 기록 요약] {ctx.store['name']} · {y}년 {m}월"]
+        for w in workers:
+            r, _ = month_result(ledger, ctx.store, w, y, m)
+            n_d = sum(1 for x in r.open_days if x.status == "dispute")
+            n_p = sum(1 for x in r.open_days if x.status == "pending")
+            n_n = sum(1 for x in r.open_days if x.status == "none")
+            out.append(f"- {w['name']}: 확정 근무 {r.work_days}일({fmt_minutes(r.worked_min)}), "
+                       f"확인 대기 {n_p}건, 이견 {n_d}건, 기록 없음 {n_n}건")
+        out += ["", "직원 이름을 말하면 날짜별로 보여 줘요. 예: \"민지 11월 근무 기록 보여 줘\""]
+        return "\n".join(out)
+    w = ctx.worker
+    first, last = core.month_bounds(y, m)
+    start, _ = core.calc_range(y, m)
+    days = build_days(ledger, w, start, last)
+    core.mark_overtime(days)
+    out = [f"[근무 기록] {ctx.store['name']} · {w['name']} · {y}년 {m}월"]
+    counts = {"work": 0, "absent": 0, "pending": 0, "dispute": 0, "none": 0}
+    for d in sorted(days):
+        day = days[d]
+        if d < first:
+            continue
+        has_log = day.status != "none"
+        if not has_log and not (day.planned and day.employed):
+            continue
+        plan = (day.planned.text() if day.planned else "쉬는 날") + (" [합의한 변경]" if day.changed else "")
+        if day.status == "work":
+            counts["work"] += 1
+            line = f"- {fmt_date(d)} 확정: {day.actual.text()}"
+            if day.planned != day.actual:
+                line += f" / 예정 {plan}"
+            if day.over:
+                line += f" / 예정보다 {fmt_minutes(day.over)} 더 근무"
+            if day.actual.night:
+                line += f" / 야간 {fmt_minutes(day.actual.night)}"
+        elif day.status == "absent":
+            counts["absent"] += 1
+            line = f"- {fmt_date(d)} 확정 결근 / 예정 {plan}"
+        elif day.status == "dispute":
+            counts["dispute"] += 1
+            line = open_day_line(day) + "\n" + dispute_impact(day, w["wage"])
+        elif day.status == "pending":
+            counts["pending"] += 1
+            line = open_day_line(day)
+        else:
+            if d > today():
+                continue
+            counts["none"] += 1
+            line = open_day_line(day)
+        out.append(line)
+    out += [
+        "",
+        f"요약: 확정 근무 {counts['work']}일, 확정 결근 {counts['absent']}일, 확인 대기 {counts['pending']}건, "
+        f"이견 {counts['dispute']}건, 기록 없음 {counts['none']}건",
+    ]
+    if counts["pending"] or counts["dispute"] or counts["none"]:
+        out.append("확정되지 않은 날이 있으면 급여는 잠정으로 계산돼요. 이견은 알바랑이 판정하지 않아요.")
+    out += ["", "이어서 할 수 있는 말: \"확인 대기 기록 모두 확인할게\" · \"11월 25일은 상대 기록으로 맞출게\" · \"11월 급여 계산해 줘\""]
+    return "\n".join(out)
+
+
+def accept_logs(ledger: Ledger, code, date_text: str = "", month: str = "", worker: str = "") -> str:
+    ctx = resolve(ledger, code, worker)
+    writable(ctx)
+    w = ctx.worker
+    has_date = bool(str(date_text or "").strip())
+    if not has_date and not str(month or "").strip():
+        raise UserError("어느 날(예: 2026-11-25) 또는 어느 달(예: 2026-11)의 기록을 확인할지 알려 주세요.")
+    if has_date:
+        d = core.parse_date(date_text)
+        targets = [d]
+    else:
+        y, m = core.parse_month(month)
+        first, last = core.month_bounds(y, m)
+        targets = [first + timedelta(days=i) for i in range((last - first).days + 1)]
+    rows = {date.fromisoformat(r["day"]): r for r in ledger.logs(w["id"], targets[0], targets[-1])}
+    mine_col = "owner_claim" if ctx.role == "owner" else "worker_claim"
+    their_col = "worker_claim" if ctx.role == "owner" else "owner_claim"
+    done, skipped = [], []
+    for d in targets:
+        row = rows.get(d)
+        if not row:
+            continue
+        mine, theirs = claim_from(row[mine_col]), claim_from(row[their_col])
+        if theirs is None or mine == theirs:
+            continue
+        if mine is not None and not has_date:
+            skipped.append(d)          # 이견은 날짜를 짚어서만 맞춘다
+            continue
+        ledger.set_claim(w["id"], d, ctx.role, theirs)
+        done.append((d, theirs, mine))
+    title = f"[근무 기록 확인] {w['name']}"
+    if not done and not skipped:
+        if has_date and rows.get(targets[0]) is None:
+            return f"{title} · {fmt_date(targets[0])}에는 {ctx.other_subj} 남긴 기록이 없어요."
+        return f"{title} · 확인할 {ctx.other} 기록이 없어요. 이미 모두 확정됐거나 {ctx.other} 기록이 없어요."
+    out = [title]
+    for d, theirs, mine in done:
+        if mine is None:
+            out.append(f"- {fmt_date(d)} 확정: {claim_text(theirs)}")
+        else:
+            out.append(f"- {fmt_date(d)} 확정: {ctx.other} 기록에 맞췄어요. {claim_text(theirs)} (고치기 전 내 기록: {claim_text(mine)})")
+    if skipped:
+        out.append("")
+        out.append("이견이 있는 날은 한꺼번에 맞추지 않았어요: " + ", ".join(fmt_date(d) for d in skipped))
+        out.append("그날 기록을 상대 것으로 맞추려면 날짜를 짚어 말해 주세요. 예: \"11월 25일은 상대 기록으로 맞출게\"")
+    out += ["", "이어서 할 수 있는 말: \"이번 달 급여 계산해 줘\""]
+    return "\n".join(out)
+
+
+# ----------------------------------------------------------------------------
+# 5. 정산
+# ----------------------------------------------------------------------------
+
+def calc_pay(ledger: Ledger, code, month, worker: str = "") -> str:
+    y, m = core.parse_month(month)
+    ctx = resolve(ledger, code, worker)
+    w, store = ctx.worker, ctx.store
+    r, _ = month_result(ledger, store, w, y, m)
+    out = [
+        f"[{y}년 {m}월 급여] {store['name']} · {w['name']} · 시급 {won(w['wage'])} · {size_text(store)}",
+        "상태: " + ("확정 (양쪽이 확인한 기록만으로 계산)" if r.settled else "잠정 (확정되지 않은 날이 있어요)"),
+        "",
+        *pay_block(r),
+        "",
+        "주별 주휴",
+        *(week_block(r) or ["- 이 달에 일요일이 드는 주가 없어요."]),
+    ]
+    if not r.settled:
+        out += ["", "확정되지 않은 날 (아래 날은 금액에 넣지 않았어요)"]
+        for day in r.open_days:
+            out.append(open_day_line(day))
+            if day.status == "dispute":
+                imp = dispute_impact(day, w["wage"])
+                if imp:
+                    out.append(imp)
+    if r.notes:
+        out += ["", "확인할 점", *[f"- {n}" for n in r.notes]]
+    out += [
+        "",
+        "계산 기준: 기본급과 가산은 이 달에 일한 날, 주휴수당은 그 주 일요일이 이 달에 드는 주. 세금과 4대보험을 빼기 전 금액이에요.",
+        "사장님과 알바가 각자 코드로 물어도 같은 금액이 나와요.",
+        "",
+    ]
+    slip = ledger.payslip(w["id"], f"{y:04d}-{m:02d}")
+    if ctx.role == "owner":
+        if r.settled:
+            out.append("사장님이 챙길 일: 임금을 줄 때 임금명세서를 함께 줘야 해요. "
+                       + ("이 달 명세서는 이미 발급했어요." if slip else "\"명세서 발급해 줘\"라고 말하면 만들어요."))
+        else:
+            out.append("사장님이 챙길 일: 확정되지 않은 날을 알바와 확인해 주세요. 모두 확정돼야 명세서를 발급할 수 있어요.")
+    else:
+        if r.settled:
+            out.append("받을 돈 확인: 실제 받은 금액을 말하면 대조해 줘요. 예: \"70만 원 들어왔어\"")
+        else:
+            out.append("알바가 챙길 일: 확정되지 않은 날을 사장님과 확인해 주세요. 모두 확정되면 금액이 정해져요.")
+    return "\n".join(out)
+
+
+def parse_deductions(text) -> list[tuple[str, int]]:
+    s = str(text or "").strip()
+    if not s or s in ("없음", "없어", "0"):
+        return []
+    items = []
+    s = re.sub(r"(?<=\d),(?=\d{3}(?!\d))", "", s)      # 3,000 → 3000
+    for seg in re.split(r"[,;\n/]+", s):
+        seg = seg.strip()
+        if not seg:
+            continue
+        m = re.fullmatch(r"(.+?)\s*[:=]?\s*(\d+)\s*원?", seg)
+        if not m:
+            raise UserError(f"공제 항목을 읽지 못했어요. '소득세 3000, 고용보험 5400'처럼 알려 주세요. (받은 값: '{seg}')")
+        name, amount = m.group(1).strip(" :="), int(m.group(2).replace(",", ""))
+        if not name or amount < 0:
+            raise UserError(f"공제 항목을 다시 확인해 주세요. (받은 값: '{seg}')")
+        items.append((name[:20], amount))
+    return items
+
+
+def default_pay_date(year: int, month: int, payday: int) -> date:
+    ny, nm = (year + 1, 1) if month == 12 else (year, month + 1)
+    last = core.month_bounds(ny, nm)[1].day
+    return date(ny, nm, min(payday, last))
+
+
+def payslip_text(store, worker, data: dict) -> list[str]:
+    out = [
+        f"임금명세서 · {data['year']}년 {data['month']}월분",
+        f"- 사업장: {store['name']}",
+        f"- 근로자: {worker['name']} (직원 번호 {data.get('worker_no', '-')})",
+        f"- 임금 지급일: {data['pay_date']}",
+        "",
+        "지급 항목과 계산 방법",
+    ]
+    for name, formula, amount in data["items"]:
+        out.append(f"- {name}: {formula} = {won(amount)}")
+    out.append(f"- 임금 총액: {won(data['total'])}")
+    out += ["", "공제 항목"]
+    if data["deductions"]:
+        for name, amount in data["deductions"]:
+            out.append(f"- {name}: {won(amount)}")
+    else:
+        out.append("- 없음")
+    out += [
+        f"- 공제 총액: {won(data['deduct_total'])}",
+        "",
+        f"실지급액: {won(data['total'])} − {won(data['deduct_total'])} = {won(data['net'])}",
+    ]
+    return out
+
+
+def issue_payslip(ledger: Ledger, admin_code, month, worker: str = "", deductions: str = "", pay_date: str = "") -> str:
+    y, m = core.parse_month(month)
+    ctx = resolve(ledger, admin_code, worker)
+    if ctx.role != "owner":
+        raise UserError("임금명세서는 사장님의 관리 코드(G-로 시작)로만 발급할 수 있어요. 알바는 \"명세서 보여 줘\"로 볼 수 있어요.")
+    writable(ctx)
+    w, store = ctx.worker, ctx.store
+    r, _ = month_result(ledger, store, w, y, m)
+    if not r.settled:
+        out = [
+            f"[임금명세서] {w['name']} · {y}년 {m}월분은 아직 발급할 수 없어요.",
+            "확정되지 않은 날이 있어요. 양쪽이 확인한 기록으로만 명세서를 만들어요.",
+            *[open_day_line(d) for d in r.open_days],
+            "",
+            "이어서 할 수 있는 말: \"확인 대기 기록 모두 확인할게\" · \"11월 25일은 상대 기록으로 맞출게\"",
+        ]
+        return "\n".join(out)
+    if r.work_days == 0 and r.total == 0:
+        raise UserError(f"{y}년 {m}월에 확정된 근무가 없어 명세서를 만들 수 없어요.")
+    deds = parse_deductions(deductions)
+    deduct_total = sum(a for _, a in deds)
+    if deduct_total > r.total:
+        raise UserError(f"공제 총액 {won(deduct_total)}이 임금 총액 {won(r.total)}보다 커요. 공제 금액을 확인해 주세요.")
+    pd = core.parse_date(pay_date, "임금 지급일") if str(pay_date or "").strip() else default_pay_date(y, m, store["payday"])
+    items = [["기본급", f"{fmt_minutes(r.worked_min)} × {won(r.wage)}", r.base]]
+    if r.holiday_pay:
+        items.append(["주휴수당", f"{fmt_minutes(r.holiday_min)} × {won(r.wage)}", r.holiday_pay])
+    if r.over_pay:
+        items.append(["초과·연장근로 가산", f"{fmt_minutes(r.over_min)} × {won(r.wage)} × 50%", r.over_pay])
+    if r.night_pay:
+        items.append(["야간근로 가산", f"{fmt_minutes(r.night_min)} × {won(r.wage)} × 50%", r.night_pay])
+    data = {
+        "year": y, "month": m, "pay_date": fmt_date(pd), "items": items, "total": r.total,
+        "deductions": [[n, a] for n, a in deds], "deduct_total": deduct_total, "net": r.total - deduct_total,
+        "work_days": r.work_days,
+        "worker_no": [x["id"] for x in ledger.workers(store["id"])].index(w["id"]) + 1,
+    }
+    ledger.save_payslip(w["id"], f"{y:04d}-{m:02d}", data)
+    out = ["[임금명세서 발급]", *payslip_text(store, w, data)]
+    if not str(pay_date or "").strip():
+        out += ["", f"임금 지급일은 가게 설정(매월 {store['payday']}일)에 따라 다음 달 날짜로 적었어요. 다르면 지급일을 알려 주세요."]
+    if not deds:
+        out.append("공제 항목은 받지 않아 '없음'으로 적었어요. 세금이나 4대보험을 떼면 금액을 알려 주세요(알바랑은 공제액을 계산하지 않아요).")
+    if r.notes:
+        out += ["", "확인할 점", *[f"- {n}" for n in r.notes]]
+    out += [
+        "",
+        f"이 명세서는 {w['name']} 님도 초대 코드로 볼 수 있어요. 임금을 줄 때 이 내용을 서면이나 메시지로 전해 주세요.",
+        "근거: 근로기준법 제48조 제2항, 같은 법 시행령 제27조의2",
+    ]
+    return "\n".join(out)
+
+
+def view_payslip(ledger: Ledger, code, month, worker: str = "") -> str:
+    y, m = core.parse_month(month)
+    ctx = resolve(ledger, code, worker)
+    data = ledger.payslip(ctx.worker["id"], f"{y:04d}-{m:02d}")
+    if not data:
+        return (f"[임금명세서] {ctx.worker['name']} · {y}년 {m}월분 명세서는 아직 발급되지 않았어요. "
+                "사장님이 근무 기록을 모두 확정한 뒤 발급할 수 있어요.")
+    return "\n".join(["[임금명세서]", *payslip_text(ctx.store, ctx.worker, data)])
+
+
+def check_received(ledger: Ledger, invite_code, month, received_amount) -> str:
+    y, m = core.parse_month(month)
+    ctx = resolve(ledger, invite_code)
+    if ctx.role != "worker":
+        raise UserError("받은 금액 대조는 알바의 초대 코드(A-로 시작)로 해요.")
+    w, store = ctx.worker, ctx.store
+    try:
+        got = int(str(received_amount).replace(",", "").replace("원", "").strip())
+    except ValueError:
+        raise UserError(f"받은 금액을 숫자(원)로 알려 주세요. 예: 700000 (받은 값: '{received_amount}')") from None
+    if got < 0:
+        raise UserError("받은 금액은 0원 이상이어야 해요.")
+    r, _ = month_result(ledger, store, w, y, m)
+    slip = ledger.payslip(w["id"], f"{y:04d}-{m:02d}")
+    out = [f"[받은 금액 대조] {store['name']} · {w['name']} · {y}년 {m}월분", f"- 받은 금액: {won(got)}"]
+    if slip:
+        expected, basis = slip["net"], "임금명세서의 실지급액"
+        out.append(f"- 임금명세서 실지급액: {won(slip['net'])} (임금 총액 {won(slip['total'])} − 공제 {won(slip['deduct_total'])})")
+        if slip["total"] != r.total or not r.settled:
+            out.append(f"- 참고: 명세서 발급 뒤 근무 기록이 바뀌었어요. 지금 기록으로 계산한 임금 총액은 {won(r.total)}"
+                       + ("(잠정)" if not r.settled else "") + "이에요. 사장님께 명세서를 다시 발급해 달라고 하세요.")
+    else:
+        expected, basis = r.total, "근무 기록으로 계산한 임금 총액(세전)"
+        out.append(f"- 근무 기록으로 계산한 임금 총액(세전): {won(r.total)}" + (" (잠정)" if not r.settled else ""))
+        out.append("- 임금명세서가 아직 발급되지 않아 공제 전 금액과 비교했어요.")
+    diff = got - expected
+    out.append("")
+    if diff == 0:
+        out.append(f"결과: {basis}과 같아요.")
+    elif diff < 0:
+        out.append(f"결과: {basis}보다 {won(-diff)} 적게 들어왔어요.")
+    else:
+        out.append(f"결과: {basis}보다 {won(diff)} 많이 들어왔어요.")
+    if diff != 0:
+        out += ["", "항목별로 확인해 보세요", *pay_block(r)]
+        if not slip:
+            out.append("- 세금·4대보험 공제가 있었다면 그만큼 적게 들어올 수 있어요. 임금명세서를 요청해 공제 내역을 확인하세요.")
+        if not r.settled:
+            out += ["", "확정되지 않은 날", *[open_day_line(d) for d in r.open_days]]
+        if diff < 0:
+            out += [
+                "",
+                "사장님께 보낼 말",
+                f"\"{y}년 {m}월분 급여가 {won(got)} 들어왔는데, 알바랑 기록으로는 {won(expected)}이에요. "
+                f"{won(-diff)} 차이가 나는데 임금명세서와 함께 확인 부탁드려요.\"",
+                "",
+                "서로 확인해도 해결되지 않으면 고용노동부 고객상담센터(국번 없이 1350)에서 상담받을 수 있어요.",
+            ]
+    return "\n".join(out)
