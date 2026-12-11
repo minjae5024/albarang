@@ -54,6 +54,8 @@ def describe(e) -> str:
         return f"{name} {_day(d['day'])} {head}: {_claim_text(d['after'])}{before}"
     if kind == "payslip_issued":
         return f"{name} {d['month']} 임금명세서 발급: 임금 총액 {won(d['total'])}, 실지급액 {won(d['net'])}"
+    if kind == "code_reissued":
+        return "관리 코드를 새로 만듦" if d.get("target") == "owner" else f"{name} 초대 코드를 새로 만듦"
     if kind == "ledger_restored":
         return f"보관 코드로 장부 복원 (복원 전 이력 {d.get('count', 0)}건, 복원 전 검증값 {str(d.get('head', ''))[:8]})"
     return kind
@@ -73,6 +75,10 @@ def _subject(e) -> str:
     return e["at"][:10]
 
 
+def _read_month(month):
+    return service.read_month(month)
+
+
 def view_history(ledger: Ledger, code, month: str = "", date_text: str = "", worker: str = "") -> str:
     ctx = service.resolve(ledger, code, worker, need_worker=False)
     events = ledger.events(ctx.store["id"])
@@ -87,11 +93,11 @@ def view_history(ledger: Ledger, code, month: str = "", date_text: str = "", wor
     has_date = bool(str(date_text or "").strip())
     has_month = bool(str(month or "").strip())
     if has_date:
-        d = core.parse_date(date_text).isoformat()
+        d = service.read_date(date_text, prefer="past").isoformat()
         events = [e for e in events if _subject(e) == d]
         title += f" · {d}"
     elif has_month:
-        y, m = core.parse_month(month)
+        y, m = _read_month(month)
         prefix = f"{y:04d}-{m:02d}"
         events = [e for e in events if _subject(e).startswith(prefix)]
         title += f" · {y}년 {m}월"
@@ -111,10 +117,10 @@ def view_history(ledger: Ledger, code, month: str = "", date_text: str = "", wor
     out += [
         "",
         f"가게 전체 이력 {total}건 · 마지막 검증값 {head[:8]}"
-        + (" · 이력 검증 통과" if ok else f" · 경고: #{broken}번 이력부터 해시가 맞지 않아요"),
-        "이력은 지우거나 고칠 수 없고 덧붙이기만 돼요. 줄 끝의 [ ]는 그 이력까지의 해시 앞 8자예요.",
+        + (" · 이력 검증 통과" if ok else f" · 경고: #{broken}번 이력부터 검증값이 맞지 않아요"),
+        "이력은 지우거나 고칠 수 없고 덧붙이기만 돼요. 줄 끝의 [ ]는 그 줄까지의 검증값이에요. 중간을 고치면 그 뒤 검증값이 모두 달라져요.",
         "",
-        "이어서 할 수 있는 말: \"장부 이력 검증해 줘\" · \"11월 명세서 검증해 줘\"",
+        "이어서 할 수 있는 말(코드와 함께): \"장부 이력 검증해 줘\" · \"지난달 명세서 검증해 줘\"",
     ]
     return "\n".join(out)
 
@@ -125,21 +131,21 @@ def verify_ledger(ledger: Ledger, code) -> str:
     out = [f"[장부 이력 검증] {ctx.store['name']}"]
     if ok:
         out += [
-            f"- 결과: 통과. 이력 {count}건의 해시를 처음부터 다시 계산했고 모두 맞아요.",
+            f"- 결과: 통과. 이력 {count}건을 처음부터 다시 계산했고, 저장된 뒤 고쳐진 곳이 없어요.",
             f"- 마지막 검증값: {head[:8]}",
             "",
             "사장님과 알바가 각자 코드로 검증해 같은 검증값이 나오면 같은 장부를 보고 있는 거예요.",
         ]
     else:
         out += [
-            f"- 결과: 불일치. #{broken}번 이력부터 해시가 맞지 않아요. 그 앞의 {count}건은 맞아요.",
+            f"- 결과: 불일치. #{broken}번 이력부터 검증값이 맞지 않아요. 그 앞의 {count}건은 맞아요.",
             "- 이력이 저장된 뒤에 바뀌었을 수 있어요. 그 뒤 기록은 서로 다시 확인해 주세요.",
         ]
     return "\n".join(out)
 
 
 def verify_payslip(ledger: Ledger, code, month, worker: str = "", seal: str = "") -> str:
-    y, m = core.parse_month(month)
+    y, m = _read_month(month)
     ctx = service.resolve(ledger, code, worker)
     w, store = ctx.worker, ctx.store
     data = ledger.payslip(w["id"], f"{y:04d}-{m:02d}")
@@ -163,9 +169,9 @@ def verify_payslip(ledger: Ledger, code, month, worker: str = "", seal: str = ""
         later = []
     else:
         if issued["hash"][:8] != data.get("seal") or (not ok and broken <= issued["seq"]):
-            out.append("- 경고: 발급 이력의 해시가 명세서 검증값과 맞지 않아요. 발급 뒤 이력이 바뀌었을 수 있어요.")
+            out.append("- 경고: 발급 기록이 명세서 검증값과 맞지 않아요. 발급 뒤 이력이 바뀌었을 수 있어요.")
         else:
-            out.append("- 발급 이력의 해시가 검증값과 같아요. 발급 시점까지의 이력은 그대로예요.")
+            out.append("- 발급 기록과 명세서 검증값이 같아요. 발급할 때까지의 이력은 그대로예요.")
         start, last = core.calc_range(y, m)
         later = []
         for e in events:
@@ -177,7 +183,7 @@ def verify_payslip(ledger: Ledger, code, month, worker: str = "", seal: str = ""
     if later:
         out += ["", f"발급 뒤에 바뀐 이 달 기록 {len(later)}건", *[event_line(e) for e in later]]
     if r.total != data["total"] or not r.settled:
-        state = "잠정" if not r.settled else "확정"
+        state = "임시" if not r.settled else "확정"
         out += [
             "",
             f"결과: 다시 발급이 필요해요. 명세서의 임금 총액은 {won(data['total'])}인데, "

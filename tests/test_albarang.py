@@ -187,7 +187,8 @@ def test_demo_junho_settled(L):
 def test_same_amount_for_both_sides(L):
     owner = service.calc_pay(L, demo.DEMO_ADMIN, "2026-11", "준호")
     worker = service.calc_pay(L, demo.DEMO_JUNHO, "2026-11")
-    assert "합계(세전): 1,039,500원" in owner and "합계(세전): 1,039,500원" in worker
+    line = "합계(세전, 세금·보험을 빼기 전): 1,039,500원"
+    assert line in owner and line in worker
     assert owner.split("\n\n")[1] == worker.split("\n\n")[1]       # 금액 부분이 글자까지 같음
 
 
@@ -314,7 +315,7 @@ def test_new_store_small_shop(L):
     A = codes(service.create_store(L, "편의점 달", False, 5))[0]
     out = service.add_worker(L, A, "서연", 10_320, "화목 18:00-23:00, 토 18:00-24:00 휴게30", "2026-11-02")
     W = codes(out)[0]
-    assert "주 소정근로: 15시간 30분" in out and "대상 아님 (상시 5인 미만)" in out
+    assert "일하기로 한 시간: 주 15시간 30분" in out and "대상 아님 (상시 5인 미만)" in out
     assert "휴게 없음" in out                                    # 5시간 근무에 휴게 없음 → 확인할 점
     with pytest.raises(UserError, match="이미 등록"):
         service.add_worker(L, A, "서연", 10_320, "화 18:00-23:00", "2026-11-02")
@@ -487,7 +488,8 @@ def test_import_rejects_broken_code(L):
 def test_store_summary_and_month_close(L):
     s = summary.store_summary(L, demo.DEMO_ADMIN, "2026-11")
     assert "합계(세전): 1,706,250원" in s and "민지: 666,750원" in s and "준호: 1,039,500원" in s
-    assert "주휴수당 302,000원" in s and "잠정(미확정 2일)" in s
+    assert "주휴수당 302,000원" in s and "임시(미확정 2일)" in s
+    assert "한 줄로: 11월 인건비는 1,706,250원이에요" in s
     c = summary.month_close(L, demo.DEMO_ADMIN, "2026-11")
     assert "마감 완료 1명 / 전체 2명" in c and "확인 대기 1건, 이견 1건" in c
     assert "1. 민지 확인 대기 1건 확인" in c and "2. 민지 2026-11-25(수) 이견" in c
@@ -572,3 +574,193 @@ def test_outputs_have_no_tilde(tmp_path):
     ]
     for o in outs:
         assert "~" not in o, o
+
+
+# -- v1.4: 말한 그대로 받는 날짜, 물은 것만 답하기, 새 소식, 실제 받는 돈 ---------------
+
+FRI = date(2026, 12, 11)      # 테스트의 오늘(금요일)
+
+
+@pytest.mark.parametrize("text,prefer,expected", [
+    ("오늘", "", date(2026, 12, 11)), ("어제", "", date(2026, 12, 10)), ("그저께", "", date(2026, 12, 9)),
+    ("내일", "", date(2026, 12, 12)), ("모레", "", date(2026, 12, 13)),
+    ("월요일", "", date(2026, 12, 7)), ("이번 주 일요일", "", date(2026, 12, 13)),
+    ("다음 주 금요일", "", date(2026, 12, 18)), ("지난주 수요일", "", date(2026, 12, 2)),
+    ("토요일", "past", date(2026, 12, 5)), ("월요일", "future", date(2026, 12, 14)),
+    ("12월 4일", "", date(2026, 12, 4)), ("11/25", "", date(2026, 11, 25)), ("1월 5일", "", date(2027, 1, 5)),
+    ("4일", "", date(2026, 12, 4)), ("2026-11-03", "", date(2026, 11, 3)), ("26.11.3", "", date(2026, 11, 3)),
+    ("20261103", "", date(2026, 11, 3)), ("12월 4일(금)", "", date(2026, 12, 4)),
+])
+def test_read_day(text, prefer, expected):
+    assert core.read_day(text, FRI, prefer=prefer) == expected
+
+
+@pytest.mark.parametrize("text", ["", "언젠가", "13월 40일", "매일", "휴일"])
+def test_read_day_bad(text):
+    with pytest.raises(UserError):
+        core.read_day(text, FRI)
+
+
+@pytest.mark.parametrize("text,expected", [
+    ("이번 달", (2026, 12)), ("지난달", (2026, 11)), ("저번 달", (2026, 11)), ("다음 달", (2027, 1)),
+    ("11월", (2026, 11)), ("1월", (2027, 1)), ("2026-11", (2026, 11)), ("2026년 11월", (2026, 11)), ("202611", (2026, 11)),
+])
+def test_read_month(text, expected):
+    assert core.read_month(text, FRI) == expected
+    assert service.read_month("") == (2026, 12)
+
+
+def test_tools_take_spoken_dates(L):
+    assert service.calc_pay(L, demo.DEMO_MINJI, "지난달") == service.calc_pay(L, demo.DEMO_MINJI, "2026-11")
+    assert service.review_logs(L, demo.DEMO_ADMIN, "11월", "민지") == service.review_logs(L, demo.DEMO_ADMIN, "2026-11", "민지")
+    assert service.view_week(L, demo.DEMO_MINJI, "12월 4일") == service.view_week(L, demo.DEMO_MINJI, "2026-12-04")
+    assert "2026년 12월" in summary.month_close(L, demo.DEMO_ADMIN, "")
+    A, M, _ = codes(demo.practice_store(L))[:3]
+    out = service.log_work(L, M, "어제", "10:00-15:30 휴게30")        # 12/10(목)은 쉬는 날이지만 기록은 남는다
+    assert "2026-12-10(목)" in out
+    out = service.propose_change(L, M, "월요일", "휴무")               # 지난 월요일이 아니라 다가오는 월요일
+    assert "2026-12-14(월)" in out
+
+
+def test_day_status_answers_one_day(L):
+    out = service.day_status(L, demo.DEMO_MINJI, "12월 4일")
+    lines = out.split("\n")
+    assert lines[0] == "[하루 상태] 카페 봄 · 민지 · 2026-12-04(금)"
+    assert lines[1].startswith("한 줄로: 알바가 올린 변경 요청 3번(휴무)은 사장님이 아직 답하지 않았어요.")
+    assert "사유: 기말시험" in out and len(lines) <= 6
+    assert "변경 요청 3번 수락할게" in service.day_status(L, demo.DEMO_ADMIN, "2026-12-04", "민지")
+    dispute = service.day_status(L, demo.DEMO_ADMIN, "2026-11-25", "민지")
+    assert "이견" in dispute and "차이 30분" in dispute and "5,250원" in dispute
+    done = service.day_status(L, demo.DEMO_MINJI, "2026-11-18")
+    assert "변경 요청 1번" in done and "수락" in done and "쉬는 날" in done
+    assert "근무 기록은 양쪽이 확인해 확정됐어요" in service.day_status(L, demo.DEMO_MINJI, "2026-11-02")
+
+
+def test_todo_and_news(L):
+    demo_todo = service.todo(L, demo.DEMO_ADMIN)
+    assert "한 줄로: 지금 챙길 일이 3건" in demo_todo and "최근 소식" in demo_todo
+    assert service.todo(L, demo.DEMO_ADMIN) == demo_todo            # 읽기 전용 데모는 볼 때마다 같다
+    assert "사장님의 답을 기다리는 일" in service.todo(L, demo.DEMO_MINJI)
+    A, M, _ = codes(demo.practice_store(L))[:3]
+    first = service.todo(L, A)
+    assert "새 소식 (지난번 확인한 뒤로 알바가 한 일" in first
+    assert "한 일이 없어요" in service.todo(L, A)                    # 한 번 본 소식은 다시 나오지 않는다
+    service.log_work(L, M, "2026-12-02", "10:00-15:30 휴게30")
+    again = service.my_page(L, A)
+    assert "한 일 1건" in again and "민지 2026-12-02(수) 근무 기록" in again
+    assert "한 일이 없어요" in service.my_page(L, A)
+    worker_view = service.todo(L, M)                                # 알바는 자기에 관한 사장님의 일만 본다
+    assert "준호" not in worker_view
+
+
+def test_answer_change_without_number(L):
+    A, M, _ = codes(demo.practice_store(L))[:3]
+    out = service.answer_change(L, A, 0, True, "민지")               # 답할 요청이 하나뿐이면 그 요청
+    assert "[근무 변경 확정] 민지 · 2026-12-04(금) → 휴무" in out and "알바에게 보낼 말" in out
+    assert "답할 변경 요청이 없어요" in service.answer_change(L, A, 0, True, "민지")
+    service.propose_change(L, A, "2026-12-07", "10:00-17:00 휴게60", "민지")
+    service.propose_change(L, A, "2026-12-09", "휴무", "민지")
+    many = service.answer_change(L, M, 0, True)
+    assert "답할 요청이 2건" in many and "4번" in many and "5번" in many
+
+
+def test_accept_all_waiting_without_month(L):
+    A, M, _ = codes(demo.practice_store(L))[:3]
+    out = service.accept_logs(L, A, "", "", "민지")
+    assert "2026-11-30(월) 확정" in out and "이견이 있는 날은 한꺼번에 맞추지 않았어요: 2026-11-25(수)" in out
+    assert "2026-11-25 기록은 상대 기록으로 맞출게" in out
+
+
+def test_reissue_code(L):
+    A, M, _ = codes(demo.practice_store(L))[:3]
+    out = service.reissue_code(L, A, "민지")
+    new_m = codes(out)[0]
+    assert new_m != M and "이전 초대 코드는 이제 쓸 수 없어요" in out
+    with pytest.raises(UserError):
+        service.my_page(L, M)
+    assert "[알바 화면]" in service.my_page(L, new_m)
+    new_a = codes(service.reissue_code(L, A, "관리 코드"))[0]
+    with pytest.raises(UserError):
+        service.my_page(L, A)
+    assert "민지 초대 코드를 새로 만듦" in audit.view_history(L, new_a) and "결과: 통과" in audit.verify_ledger(L, new_a)
+    with pytest.raises(UserError):
+        service.reissue_code(L, new_m, "민지")                       # 알바 코드로는 못 바꾼다
+    with pytest.raises(UserError):
+        service.reissue_code(L, demo.DEMO_ADMIN, "민지")              # 읽기 전용 데모
+
+
+def test_take_home_and_payslip_deductions(L):
+    t = core.take_home(779_625, 930, 2026)
+    assert (t.income_tax, t.local_tax, t.insurance_total) == (23_380, 2_330, 75_757)
+    small = core.take_home(450_000, 600, 2026)
+    assert small.insurance_total == 0 and small.tax_total == 14_850
+    quick = service.quick_calc(10_320, "주3일 5시간", False, 2026)
+    assert quick.split("\n")[1].startswith("한 줄로: 한 주 185,760원, 한 달 약 807,127원이에요(세전).")
+    assert "3.3%를 떼는 경우: 807,127원 − 26,630원 = 780,497원" in quick
+    A, M, _ = codes(demo.practice_store(L))[:3]
+    service.accept_logs(L, A, "", "", "민지")
+    service.accept_logs(L, A, "2026-11-25", "", "민지")
+    pay = service.calc_pay(L, M, "지난달")
+    assert "한 줄로: 민지 님 11월 급여는 779,625원이에요(세전, 확정)." in pay
+    assert "4대보험에 가입한 경우: 779,625원 − 75,757원 = 703,868원" in pay
+    assert "3.3%를 떼는 경우: 779,625원 − 25,710원 = 753,915원" in pay
+    slip = service.issue_payslip(L, A, "2026-11", "민지", "3.3% 떼고")
+    assert "소득세(3%): 23,380원" in slip and "지방소득세(0.3%): 2,330원" in slip and "= 753,915원" in slip
+    assert "실제 받는 돈: 발급된 임금명세서 기준 753,915원" in service.calc_pay(L, M, "2026-11")
+    slip = service.issue_payslip(L, A, "2026-11", "민지", "4대보험")
+    assert "국민연금: 37,032원" in slip and "고용보험: 7,016원" in slip and "= 703,868원" in slip
+    slip = service.issue_payslip(L, A, "2026-11", "민지", "고용보험 6,120")
+    assert "= 773,505원" in slip and "요율로 계산한 값" not in slip
+
+
+def test_criteria_first_when_hours_unknown():
+    out = service.check_eligibility("", False, "주휴수당 받을 수 있나")
+    assert out.startswith("[받을 수 있는 기준]") and "15시간 이상" in out and "근무 시간" in out
+    assert "퇴직금" not in out.split("\n")[1]
+    asked = service.check_eligibility("주 20시간", False, "퇴직금")
+    assert asked.split("\n")[1] == "물어본 것: 퇴직금: 1년 이상 일하면 대상"
+    assert service.check_eligibility("주 14시간", False, "주휴").split("\n")[1].startswith("물어본 것: 주휴수당: 대상 아님")
+
+
+def test_next_steps_and_new_topics():
+    out = service.next_steps("사장이 주휴수당 안 준대 어떡해")
+    assert "주휴수당을 못 받고 있을 때" in out and "알바랑에서 지금 할 수 있는 일" in out and "1350" in out
+    assert "상대에게 보낼 말" in out and "판정하지 않아요" in out
+    assert "월급이 덜 들어왔거나" in service.next_steps("월급이 덜 들어왔어")
+    assert "갑자기 그만두라는" in service.next_steps("내일부터 나오지 말래")
+    assert "3.3%나 보험료를" in service.next_steps("월급에서 3.3% 뗐어")
+    assert "어떤 상황인지 알려 주세요" in service.next_steps("음")
+    assert "사업소득 원천징수" in service.show_basis("3.3%가 뭐야")
+    assert "8자리 번호" in service.show_basis("검증값 뜻")
+    assert "1350" in service.show_basis("범위") and "기억하지 못해요" in service.show_basis("범위")
+
+
+def test_backup_nudge(L):
+    assert "보관" not in service.my_page(L, demo.DEMO_ADMIN).replace("보관 코드", "")   # 읽기 전용 데모에는 알리지 않는다
+    A, _, _ = codes(demo.practice_store(L))[:3]
+    assert "아직 보관 코드를 만든 적이 없어요" in service.my_page(L, A)
+    archive.export_ledger(L, A)
+    assert "보관:" not in service.my_page(L, A)
+    for d in ("2026-12-01", "2026-12-02", "2026-12-03", "2026-12-04", "2026-12-05"):
+        service.log_work(L, A, d, "결근", "준호") if d >= "2026-12-05" else service.log_work(L, A, d, "10:00-15:30 휴게30", "민지")
+    assert "마지막으로 보관한 뒤 장부가 5번 바뀌었어요" in service.todo(L, A)
+
+
+def test_new_outputs_are_clean(L):
+    A, M, J = codes(demo.practice_store(L))[:3]
+    outs = [
+        service.todo(L, A), service.todo(L, M), service.day_status(L, M, "2026-12-04"),
+        service.day_status(L, A, "2026-11-25", "민지"), service.next_steps("주휴수당"), service.next_steps(""),
+        service.show_basis("공제"), service.show_basis("용어"), service.check_eligibility("", False, ""),
+        service.check_eligibility("주 20시간", True, "4대보험"),
+        summary.estimate_deductions(779_625, "월수금 10:00-15:30 휴게30", 2026),
+        service.log_work(L, M, "2026-12-02", "10:00-16:00 휴게30"),
+        service.log_work(L, A, "2026-12-02", "10:00-15:30 휴게30", "민지"),
+        service.answer_change(L, A, 0, False, "민지"),
+        service.reissue_code(L, A, "준호"),
+        archive.export_ledger(L, A),
+    ]
+    for o in outs:
+        assert "~" not in o and "이(가)" not in o and "None" not in o and "알바이 " not in o and "사장님가 " not in o, o
+        for word in ("소정근로일", "실근로", "잠정", "해시"):
+            assert word not in o, (word, o)

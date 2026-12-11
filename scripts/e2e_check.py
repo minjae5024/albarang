@@ -44,6 +44,17 @@ SCENARIOS = [
     ("estimate_deductions", {"monthly_pay": 779625, "schedule": "월수금 10:00-15:30 휴게30", "year": 2026},
      "75,757원"),
     ("export_ledger", {"admin_code": "G-DEMO26"}, "ALB1."),
+    # v1.4
+    ("todo", {"code": "G-DEMO26"}, "지금 챙길 일이 3건"),
+    ("todo", {"code": "A-MINJI26"}, "사장님의 답을 기다리는 일"),
+    ("day_status", {"code": "A-MINJI26", "date": "2026-12-04"}, "사장님이 아직 답하지 않았어요"),
+    ("day_status", {"code": "G-DEMO26", "date": "2026년 11월 25일", "worker": "민지"}, "차이 30분"),
+    ("check_eligibility", {"ask": "주휴수당"}, "[받을 수 있는 기준]"),
+    ("check_eligibility", {"schedule": "주 20시간", "ask": "퇴직금"}, "물어본 것: 퇴직금: 1년 이상 일하면 대상"),
+    ("next_steps", {"situation": "사장이 주휴수당 안 준대 어떡해"}, "알바랑에서 지금 할 수 있는 일"),
+    ("show_basis", {"topic": "3.3%"}, "사업소득 원천징수"),
+    ("quick_calc", {"hourly_wage": 10000, "schedule": "주말만 8시간씩", "year": 2026}, "3.3%를 떼는 경우: 834,240원 − 27,520원 = 806,720원"),
+    ("calc_pay", {"code": "A-JUNHO26", "month": "2026년 11월"}, "한 줄로: 준호 님 11월 급여는 1,039,500원이에요(세전, 확정)."),
 ]
 
 
@@ -86,6 +97,13 @@ async def main() -> int:
                 ("month_close", {"admin_code": a, "month": "2026-11"}, "마감 완료 2명 / 전체 2명"),
                 ("verify_payslip", {"code": m, "month": "2026-11"}, "결과: 통과"),
                 ("verify_ledger", {"code": m}, "결과: 통과"),
+                ("issue_payslip", {"admin_code": a, "month": "2026-11", "worker": "민지", "deductions": "3.3%"},
+                 "= 753,915원"),
+                ("todo", {"code": m}, "민지 2026-11 임금명세서 발급"),
+                ("todo", {"code": m}, "한 일이 없어요"),
+                ("answer_change", {"code": a, "worker": "민지"}, "[근무 변경 확정] 민지 · 2026-12-04(금) → 휴무"),
+                ("reissue_code", {"admin_code": a, "who": "준호"}, "새 초대 코드"),
+                ("my_page", {"code": _j}, "찾지 못했어요"),
             ]
             for name, args, expect in steps:
                 o = text_of(await session.call_tool(name, args))

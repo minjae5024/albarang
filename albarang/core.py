@@ -95,6 +95,102 @@ def parse_month(text, label: str = "월") -> tuple[int, int]:
         raise UserError(f"{label}을 읽지 못했어요. 2026-11처럼 연-월로 알려 주세요. (받은 값: '{s}')") from None
 
 
+_REL_DAYS = (("그저께", -2), ("그제", -2), ("어제", -1), ("오늘", 0), ("내일", 1), ("모레", 2))
+_REL_WEEKS = (("다다음주", 2), ("다음주", 1), ("담주", 1), ("지지난주", -2), ("지난주", -1), ("저번주", -1),
+              ("이번주", 0), ("금주", 0))
+
+
+def read_day(text, today: date, label: str = "날짜", prefer: str = "") -> date:
+    """이용자가 말한 날짜를 읽는다. 연-월-일뿐 아니라 '어제', '다음 주 금요일', '12월 4일', '4일'도 받는다.
+
+    prefer: 요일만 말했을 때 'past'면 오늘이나 그 전의 가장 가까운 요일, 'future'면 오늘이나 그 뒤의 가장 가까운 요일.
+    """
+    s = str(text or "").strip()
+    compact = s.replace(" ", "")
+    if not compact:
+        raise UserError(f"{label}를 알려 주세요. 예: 2026-11-03, 어제, 다음 주 금요일")
+    for word, offset in _REL_DAYS:
+        if compact.startswith(word):
+            return today + timedelta(days=offset)
+    m = re.search(r"([월화수목금토일])요일", compact) or re.fullmatch(
+        r"(?:다다음주|다음주|담주|지지난주|지난주|저번주|이번주|금주)?([월화수목금토일])", compact)
+    nums = re.findall(r"\d+", s)
+    if m and not nums:
+        target = WEEKDAYS.index(m.group(1))
+        monday = today - timedelta(days=today.weekday())
+        for word, weeks in _REL_WEEKS:
+            if word in compact:
+                return monday + timedelta(days=7 * weeks + target)
+        d = monday + timedelta(days=target)
+        if prefer == "past" and d > today:
+            d -= timedelta(days=7)
+        elif prefer == "future" and d < today:
+            d += timedelta(days=7)
+        return d
+    try:
+        if len(nums) == 1 and len(nums[0]) == 8:
+            return date(int(nums[0][:4]), int(nums[0][4:6]), int(nums[0][6:]))
+        if len(nums) == 3:
+            y, mo, d = (int(n) for n in nums)
+            if y < 100:
+                y += 2000
+            return date(y, mo, d)
+        if len(nums) == 2:                      # '12월 4일', '12/4': 오늘과 가장 가까운 해로 본다
+            mo, d = int(nums[0]), int(nums[1])
+            options = []
+            for y in (today.year - 1, today.year, today.year + 1):
+                try:
+                    options.append(date(y, mo, d))
+                except ValueError:
+                    pass
+            if not options:
+                raise ValueError
+            return min(options, key=lambda x: abs((x - today).days))
+        if len(nums) == 1 and len(nums[0]) <= 2 and "일" in compact:      # '4일': 이번 달
+            return date(today.year, today.month, int(nums[0]))
+        raise ValueError
+    except ValueError:
+        raise UserError(
+            f"{label}를 읽지 못했어요. 2026-11-03, 11월 3일, 어제, 다음 주 금요일처럼 알려 주세요. (받은 값: '{s}')"
+        ) from None
+
+
+def shift_month(year: int, month: int, offset: int) -> tuple[int, int]:
+    n = year * 12 + (month - 1) + offset
+    return n // 12, n % 12 + 1
+
+
+def read_month(text, today: date, label: str = "월") -> tuple[int, int]:
+    """이용자가 말한 달을 읽는다. 연-월뿐 아니라 '이번 달', '지난달', '11월'도 받는다."""
+    s = str(text or "").strip()
+    compact = s.replace(" ", "")
+    for words, offset in ((("지지난달", "전전달"), -2), (("지난달", "저번달", "전달", "전월"), -1),
+                          (("이번달", "이달", "당월", "금월"), 0), (("다음달", "내달", "익월"), 1)):
+        if any(w in compact for w in words):
+            return shift_month(today.year, today.month, offset)
+    nums = re.findall(r"\d+", s)
+    try:
+        if len(nums) == 1 and len(nums[0]) == 6:
+            y, m = int(nums[0][:4]), int(nums[0][4:])
+        elif len(nums) == 1 and len(nums[0]) <= 2:          # '11월': 오늘과 가장 가까운 해로 본다
+            m = int(nums[0])
+            if not 1 <= m <= 12:
+                raise ValueError
+            base = today.year * 12 + today.month - 1
+            y = min((today.year - 1, today.year, today.year + 1), key=lambda yy: abs(yy * 12 + m - 1 - base))
+        elif len(nums) >= 2:
+            y, m = int(nums[0]), int(nums[1])
+            if y < 100:
+                y += 2000
+        else:
+            raise ValueError
+        if y < 2000 or not 1 <= m <= 12:
+            raise ValueError
+        return y, m
+    except ValueError:
+        raise UserError(f"{label}을 읽지 못했어요. 2026-11, 11월, 지난달처럼 알려 주세요. (받은 값: '{s}')") from None
+
+
 def parse_clock(text) -> int:
     """'10:00', '1000', '10', '10시', '10시 30분', '오후 2시 반' → 자정부터의 분."""
     s = str(text or "").strip().replace(" ", "")
@@ -157,9 +253,9 @@ class Shift:
     def text(self) -> str:
         s = f"{fmt_clock(self.start)}-{fmt_clock(self.end)}"
         if self.brk:
-            s += f" (휴게 {fmt_minutes(self.brk)}, 실근로 {fmt_minutes(self.worked)})"
+            s += f" (휴게 {fmt_minutes(self.brk)}, 일한 시간 {fmt_minutes(self.worked)})"
         else:
-            s += f" (휴게 없음, 실근로 {fmt_minutes(self.worked)})"
+            s += f" (휴게 없음, 일한 시간 {fmt_minutes(self.worked)})"
         return s
 
     def to_json(self) -> dict:
@@ -279,9 +375,9 @@ def break_issue(shift: Shift) -> str | None:
     """휴게시간이 법정 기준에 못 미치면 안내 문장."""
     brk = fmt_minutes(shift.brk) if shift.brk else "없음"
     if shift.worked >= 480 and shift.brk < 60:
-        return f"실근로 {fmt_minutes(shift.worked)}에 휴게 {brk}: 8시간 이상이면 휴게 1시간 이상이 필요해요"
+        return f"일한 시간 {fmt_minutes(shift.worked)}에 휴게 {brk}: 8시간 이상이면 휴게 1시간 이상이 필요해요"
     if shift.worked >= 240 and shift.brk < 30:
-        return (f"실근로 {fmt_minutes(shift.worked)}에 휴게 {brk}: 4시간 이상이면 휴게 30분 이상이 필요해요"
+        return (f"일한 시간 {fmt_minutes(shift.worked)}에 휴게 {brk}: 4시간 이상이면 휴게 30분 이상이 필요해요"
                 "(근로시간이 4시간인 근무에서 근로자가 쉬지 않겠다고 명시적으로 요청한 경우는 예외, 2026-12-10 시행)")
     return None
 
@@ -532,18 +628,18 @@ def week_holiday(monday: date, weekly_minutes: int, week_days: list[Day], end_da
     sunday = monday + timedelta(days=6)
     w = WeekResult(monday, sunday, "none", "")
     if weekly_minutes < rules.WEEKLY_HOLIDAY_MIN_MINUTES:
-        w.reason = f"계약상 주 소정근로 {fmt_minutes(weekly_minutes)}으로 15시간 미만"
+        w.reason = f"일하기로 한 시간이 주 {fmt_minutes(weekly_minutes)}으로 15시간 미만"
         return w
     planned = [d for d in week_days if d.planned and d.employed]
     if not planned:
-        w.reason = "이 주에 소정근로일이 없음"
+        w.reason = "이 주에 일하기로 한 날이 없음"
         return w
     if end_date and end_date < sunday:
         w.reason = "이 주 일요일 전에 근로관계가 끝남"
         return w
     absent = [d for d in planned if d.status == "absent"]
     if absent:
-        w.reason = "소정근로일 결근: " + ", ".join(fmt_date(d.d) for d in absent)
+        w.reason = "결근: " + ", ".join(fmt_date(d.d) for d in absent)
         return w
     open_days = [d for d in planned if d.status != "work"]
     if open_days:
@@ -552,7 +648,7 @@ def week_holiday(monday: date, weekly_minutes: int, week_days: list[Day], end_da
         return w
     w.state = "earned"
     w.minutes = holiday_minutes(weekly_minutes)
-    w.reason = "소정근로일 개근"
+    w.reason = "개근: 일하기로 한 날을 모두 근무"
     return w
 
 
@@ -585,7 +681,7 @@ def severance(wage: int, pattern: dict[int, Shift], start: date, last: date) -> 
     weekly = pattern_minutes(pattern)
     due = last + timedelta(days=14)
     if weekly < rules.WEEKLY_HOLIDAY_MIN_MINUTES:
-        return Severance(days, False, f"주 소정근로 {fmt_minutes(weekly)}으로 15시간 미만", due=due)
+        return Severance(days, False, f"일하기로 한 시간이 주 {fmt_minutes(weekly)}으로 15시간 미만", due=due)
     if last < add_years(start, 1) - timedelta(days=1):
         return Severance(days, False, f"계속근로 {days}일로 1년 미만", due=due)
     weekly_pay = pay_for(weekly + holiday_minutes(weekly), wage)
@@ -594,3 +690,57 @@ def severance(wage: int, pattern: dict[int, Shift], start: date, last: date) -> 
     return Severance(
         days, True, "계속근로 1년 이상, 주 15시간 이상", daily_avg=int(daily), amount=int(amount), due=due,
     )
+
+
+# ----------------------------------------------------------------------------
+# 실제 받는 돈 예상(4대보험, 3.3%)
+# ----------------------------------------------------------------------------
+
+@dataclass
+class TakeHome:
+    pay: int
+    year: int
+    has_rates: bool = False       # 그 해 4대보험 요율이 있는가
+    over60: bool = False          # 한 달 60시간 이상(국민연금·건강보험 기준)
+    employ_on: bool = False       # 고용보험 기준
+    monthly_hours: Decimal = Decimal(0)
+    pension: int = 0
+    health: int = 0
+    care: int = 0
+    employ: int = 0
+    income_tax: int = 0           # 3.3% 가운데 소득세 3%
+    local_tax: int = 0            # 3.3% 가운데 지방소득세 0.3%
+
+    @property
+    def insurance_total(self) -> int:
+        return self.pension + self.health + self.care + self.employ
+
+    @property
+    def tax_total(self) -> int:
+        return self.income_tax + self.local_tax
+
+
+def _floor_won(amount: Decimal, unit: int = 1) -> int:
+    return int(amount // unit) * unit
+
+
+def take_home(pay: int, weekly_minutes: int, year: int) -> TakeHome:
+    """한 달 임금에서 4대보험 근로자 부담분, 또는 3.3%(사업소득 원천징수)를 뗄 때의 금액."""
+    t = TakeHome(pay, year)
+    monthly_min = Decimal(weekly_minutes) * rules.WEEKS_PER_MONTH
+    t.monthly_hours = (monthly_min / 60).quantize(Decimal("0.1"), rounding=ROUND_HALF_UP)
+    t.over60 = monthly_min >= rules.MONTHLY_INSURANCE_MINUTES
+    t.employ_on = t.over60 and weekly_minutes >= rules.WEEKLY_HOLIDAY_MIN_MINUTES
+    rate = rules.insurance(year)
+    if rate is not None:
+        t.has_rates = True
+        if t.over60:
+            t.pension = _floor_won(Decimal(pay) * rate["pension"])
+            t.health = _floor_won(Decimal(pay) * rate["health"])
+            t.care = _floor_won(Decimal(t.health) * rate["care_ratio"])
+        if t.employ_on:
+            t.employ = _floor_won(Decimal(pay) * rate["employment"])
+    # 원천징수 세액은 10원 미만을 버린다.
+    t.income_tax = _floor_won(Decimal(pay) * rules.BUSINESS_INCOME_TAX_RATE, 10)
+    t.local_tax = _floor_won(Decimal(t.income_tax) * rules.LOCAL_INCOME_TAX_RATIO, 10)
+    return t

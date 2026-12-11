@@ -80,6 +80,11 @@ CREATE TABLE IF NOT EXISTS events (
     hash TEXT NOT NULL,
     UNIQUE (store_id, seq)
 );
+CREATE TABLE IF NOT EXISTS marks (
+    code TEXT PRIMARY KEY,
+    seen_seq INTEGER NOT NULL DEFAULT 0,
+    backup_seq INTEGER NOT NULL DEFAULT 0
+);
 """
 
 
@@ -312,6 +317,41 @@ class Ledger:
             self.run("UPDATE workers SET confirmed=1 WHERE id=?", (worker_id,))
             self.record(w["store_id"], "worker", "contract_confirmed", {}, worker=w["name"], at=at)
 
+    # -- 코드 다시 만들기 ---------------------------------------------------
+    def reissue_admin(self, store_id: int, at: str | None = None) -> str:
+        with self.tx():
+            store = self.store(store_id)
+            code = self._fresh_code("G")
+            self.run("UPDATE stores SET admin_code=? WHERE id=?", (code, store_id))
+            self.run("UPDATE OR REPLACE marks SET code=? WHERE code=?", (code, store["admin_code"]))
+            self.record(store_id, "owner", "code_reissued", {"target": "owner"}, at=at)
+            return code
+
+    def reissue_invite(self, worker_id: int, at: str | None = None) -> str:
+        with self.tx():
+            w = self._worker(worker_id)
+            code = self._fresh_code("A")
+            self.run("UPDATE workers SET invite_code=? WHERE id=?", (code, worker_id))
+            self.run("UPDATE OR REPLACE marks SET code=? WHERE code=?", (code, w["invite_code"]))
+            self.record(w["store_id"], "owner", "code_reissued", {"target": "worker"}, worker=w["name"], at=at)
+            return code
+
+    # -- 표시(장부가 아닌 것: 어디까지 봤는지, 어디까지 보관했는지) -----------------
+    def mark(self, code: str) -> dict:
+        row = self.one("SELECT * FROM marks WHERE code=?", (code,))
+        return {"seen_seq": row["seen_seq"], "backup_seq": row["backup_seq"]} if row else {"seen_seq": 0, "backup_seq": 0}
+
+    def set_mark(self, code: str, seen_seq: int | None = None, backup_seq: int | None = None) -> None:
+        with self.tx():
+            cur = self.mark(code)
+            self.run("INSERT OR REPLACE INTO marks (code, seen_seq, backup_seq) VALUES (?,?,?)",
+                     (code, cur["seen_seq"] if seen_seq is None else seen_seq,
+                      cur["backup_seq"] if backup_seq is None else backup_seq))
+
+    def last_seq(self, store_id: int) -> int:
+        row = self.one("SELECT COALESCE(MAX(seq), 0) AS n FROM events WHERE store_id=?", (store_id,))
+        return row["n"]
+
     # -- 근무 변경 --------------------------------------------------------
     def add_change(self, worker_id: int, day: date, shift: Shift | None, proposer: str, reason: str,
                    at: str | None = None) -> sqlite3.Row:
@@ -405,7 +445,9 @@ class Ledger:
             store = self.store_by_admin(admin_code)
             if not store:
                 return
+            self.run("DELETE FROM marks WHERE code=?", (store["admin_code"],))
             for w in self.workers(store["id"]):
+                self.run("DELETE FROM marks WHERE code=?", (w["invite_code"],))
                 for table in ("changes", "logs", "payslips"):
                     self.run(f"DELETE FROM {table} WHERE worker_id=?", (w["id"],))
             self.run("DELETE FROM events WHERE store_id=?", (store["id"],))

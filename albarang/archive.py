@@ -88,6 +88,8 @@ def export_ledger(ledger: Ledger, admin_code) -> str:
         for row in ledger.q("SELECT * FROM payslips WHERE worker_id=? ORDER BY month", (w["id"],)):
             data["p"].append([i, row["month"], json.loads(row["data"])])
     code = pack(data)
+    if not store["readonly"]:
+        ledger.set_mark(store["admin_code"], backup_seq=ledger.last_seq(store["id"]))
     return "\n".join([
         f"[장부 보관] {store['name']}",
         f"- 담은 내용: 직원 {len(workers)}명, 근무 기록 {len(data['l'])}일, 근무 변경 {len(data['c'])}건, 명세서 {len(data['p'])}건",
@@ -96,8 +98,9 @@ def export_ledger(ledger: Ledger, admin_code) -> str:
         "보관 코드(아래 한 줄 전체를 그대로 복사해 두세요)",
         code,
         "",
-        "이 코드에는 가게의 관리 코드와 초대 코드가 들어 있어요. 사장님만 보관하세요.",
-        "장부가 지워졌을 때 \"이 보관 코드로 장부 복원해 줘\"라고 하면 그대로 되살려요.",
+        "이 코드에는 가게의 관리 코드와 초대 코드가 들어 있어요. 사장님만 보관하세요(카카오톡 '나와의 채팅'에 붙여 두면 편해요).",
+        "장부가 지워졌거나 관리 코드를 잊었을 때 \"이 보관 코드로 장부 복원해 줘\"라고 하면 그대로 되살리고 관리 코드도 알려 줘요.",
+        "보관한 뒤에 바뀐 내용은 이 코드에 없어요. 장부가 바뀌면 사장님 화면에서 다시 보관하라고 알려 드려요.",
     ])
 
 
@@ -150,5 +153,5 @@ def import_ledger(ledger: Ledger, backup_code) -> str:
         f"- 복원 전 이력 {data.get('n', 0)}건(검증값 {str(data.get('h', ''))[:8]})은 복원 기록 한 건으로 이어 붙였어요. "
         "이후 변경은 새 이력으로 쌓여요.",
         "",
-        "이어서 할 수 있는 말: \"가게 현황 보여 줘\" · \"이번 달 마감 점검해 줘\"",
+        "이어서 할 수 있는 말(코드와 함께): \"가게 현황 보여 줘\" · \"이번 달 마감 점검해 줘\"",
     ])

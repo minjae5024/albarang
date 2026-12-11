@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from datetime import date
-from decimal import ROUND_DOWN, ROUND_HALF_UP, Decimal
+from decimal import ROUND_HALF_UP, Decimal
 
 from . import core, rules, service
 from .core import UserError, fmt_date, fmt_minutes, won
@@ -27,10 +27,11 @@ def _counts(r: core.PayResult) -> tuple[int, int, int]:
 
 
 def store_summary(ledger: Ledger, admin_code, month) -> str:
-    y, m = core.parse_month(month)
+    y, m = service.read_month(month)
     store, workers = _owner(ledger, admin_code, "가게 전체 인건비")
     five = bool(store["five_plus"])
-    out = [f"[가게 인건비 요약] {store['name']} · {y}년 {m}월 · {service.size_text(store)}"]
+    out = [f"[가게 인건비 요약] {store['name']} · {y}년 {m}월 · {service.size_text(store)}", ""]
+    head_at = 1
     tot = {"min": 0, "base": 0, "holiday": 0, "over": 0, "night": 0, "total": 0}
     open_total = 0
     for w in workers:
@@ -41,7 +42,7 @@ def store_summary(ledger: Ledger, admin_code, month) -> str:
         parts = [f"기본급 {won(r.base)}", f"주휴 {won(r.holiday_pay)}"]
         if five:
             parts.append(f"가산 {won(r.over_pay + r.night_pay)}")
-        state = "확정" if r.settled else f"잠정(미확정 {open_n}일)"
+        state = "확정" if r.settled else f"임시(미확정 {open_n}일)"
         out.append(f"- {w['name']}: {won(r.total)} = " + " + ".join(parts)
                    + f" · 근무 {r.work_days}일 {fmt_minutes(r.worked_min)} · {state}")
         tot["min"] += r.worked_min
@@ -50,6 +51,8 @@ def store_summary(ledger: Ledger, admin_code, month) -> str:
         tot["over"] += r.over_pay
         tot["night"] += r.night_pay
         tot["total"] += r.total
+    out[head_at] = (f"한 줄로: {m}월 인건비는 {won(tot['total'])}이에요(세전"
+                    + (f", 확정되지 않은 {open_total}일은 빼고 계산)." if open_total else ", 모두 확정)."))
     out += [
         "",
         f"합계(세전): {won(tot['total'])}",
@@ -66,13 +69,13 @@ def store_summary(ledger: Ledger, admin_code, month) -> str:
         "",
         "확정된 근무 기록만으로 계산한 금액이에요. 세금과 4대보험 사업주 부담분은 넣지 않았어요.",
         "",
-        "이어서 할 수 있는 말: \"이번 달 마감 점검해 줘\" · \"민지 11월 급여 자세히 보여 줘\"",
+        f"이어서 할 수 있는 말(코드와 함께): \"{m}월 마감 점검해 줘\" · \"{workers[0]['name']} {m}월 급여 자세히 보여 줘\"",
     ]
     return "\n".join(out)
 
 
 def month_close(ledger: Ledger, admin_code, month) -> str:
-    y, m = core.parse_month(month)
+    y, m = service.read_month(month)
     store, workers = _owner(ledger, admin_code, "월말 마감 점검")
     first, last = core.month_bounds(y, m)
     key = f"{y:04d}-{m:02d}"
@@ -103,7 +106,7 @@ def month_close(ledger: Ledger, admin_code, month) -> str:
             line += f" → 기록 확정, 명세서 발급 전 (임금 총액 {won(r.total)})"
             todo.append(f"{w['name']} 명세서 발급: \"{w['name']} {key} 임금명세서 발급해 줘\"")
         else:
-            line += f" → 미확정 (잠정 {won(r.total)})"
+            line += f" → 미확정 (임시 {won(r.total)})"
         out.append(line)
         pend_days = [d for d in r.open_days if d.status == "pending"]
         mine = [d for d in pend_days if d.owner_claim is None]
@@ -130,13 +133,10 @@ def month_close(ledger: Ledger, admin_code, month) -> str:
         "",
         f"임금 지급일은 매월 {store['payday']}일이에요. 임금을 줄 때 임금명세서를 함께 줘야 해요.",
         "",
-        "이어서 할 수 있는 말: \"가게 인건비 요약해 줘\" · \"장부 이력 검증해 줘\"",
+        *service.backup_nudge(ledger, store),
+        f"이어서 할 수 있는 말(코드와 함께): \"{m}월 가게 인건비 요약해 줘\" · \"장부 보관해 줘\"",
     ]
     return "\n".join(out)
-
-
-def _floor(amount: Decimal) -> int:
-    return int(amount.quantize(Decimal(1), rounding=ROUND_DOWN))
 
 
 def estimate_deductions(monthly_pay, schedule, year: int = 0) -> str:
@@ -152,47 +152,50 @@ def estimate_deductions(monthly_pay, schedule, year: int = 0) -> str:
     if rate is None:
         raise UserError(f"{y}년 보험료율은 알바랑에 없어요. 2026년이나 2027년으로 물어봐 주세요.")
     weekly = core.pattern_minutes(pattern)
-    monthly_min = Decimal(weekly) * rules.WEEKS_PER_MONTH
-    over60 = monthly_min >= rules.MONTHLY_INSURANCE_MINUTES
-    over15 = weekly >= rules.WEEKLY_HOLIDAY_MIN_MINUTES
-    hours = (monthly_min / 60).quantize(Decimal("0.1"), rounding=ROUND_HALF_UP)
-
-    pension = _floor(Decimal(pay) * rate["pension"]) if over60 else 0
-    health = _floor(Decimal(pay) * rate["health"]) if over60 else 0
-    care = _floor(Decimal(health) * rate["care_ratio"]) if over60 else 0
-    employ_on = over60 and over15
-    employ = _floor(Decimal(pay) * rate["employment"]) if employ_on else 0
-    total = pension + health + care + employ
+    t = core.take_home(pay, weekly, y)
+    over60, employ_on = t.over60, t.employ_on
+    pension, health, care, employ, total = t.pension, t.health, t.care, t.employ, t.insurance_total
 
     def pct(d: Decimal) -> str:
         return f"{(d * 100).normalize():f}%"
 
     out = [
-        "[4대보험 예상 공제]",
-        f"조건: 한 달 임금(세전) {won(pay)} · {label} (월 소정근로 약 {hours}시간) · {y}년 요율",
+        "[실제 받는 돈 예상]",
+        f"한 줄로: 세전 {won(pay)}에서 4대보험에 가입했으면 {won(pay - total)}, 3.3%를 떼면 {won(pay - t.tax_total)}, "
+        f"아무것도 안 떼면 {won(pay)}을 받아요.",
+        f"조건: 한 달 임금(세전) {won(pay)} · {label} (한 달 약 {t.monthly_hours}시간) · {y}년 요율",
         "",
+        "① 4대보험에 가입한 경우 (근로자 부담분)",
         f"- 국민연금: " + (f"{won(pay)} × {pct(rate['pension'])} = {won(pension)}" if over60
-                        else "대상 아님 (월 소정근로 60시간 미만. 3개월 이상 일하며 본인이 원하고 사장님이 동의하면 가입 가능)"),
+                        else "대상 아님 (한 달 60시간 미만. 3개월 이상 일하며 본인이 원하고 사장님이 동의하면 가입 가능)"),
         f"- 건강보험: " + (f"{won(pay)} × {pct(rate['health'])} = {won(health)}" if over60
-                        else "대상 아님 (월 소정근로 60시간 미만)"),
+                        else "대상 아님 (한 달 60시간 미만)"),
         f"- 장기요양보험: " + (f"건강보험료 {won(health)} × {pct(rate['care_ratio'])} = {won(care)}" if over60
                           else "대상 아님 (건강보험 대상이 아님)"),
         f"- 고용보험: " + (f"{won(pay)} × {pct(rate['employment'])} = {won(employ)}" if employ_on
                         else "대상 아님 (월 60시간 미만 또는 주 15시간 미만). 3개월 이상 계속 일하면 대상이에요"),
         "- 산재보험: 근로자 부담 없음 (사업주가 전액 부담, 근무 시간과 관계없이 적용)",
+        f"- 근로자 부담 예상 합계: {won(total)}",
+        f"- 예상 수령액(소득세 빼기 전): {won(pay)} − {won(total)} = {won(pay - total)}",
         "",
-        f"근로자 부담 예상 합계: {won(total)}",
-        f"예상 수령액(소득세 빼기 전): {won(pay)} − {won(total)} = {won(pay - total)}",
+        "② 3.3%를 떼는 경우 (사업소득으로 처리)",
+        f"- 소득세: {won(pay)} × 3% = {won(t.income_tax)} (10원 미만 버림)",
+        f"- 지방소득세: 소득세 {won(t.income_tax)} × 10% = {won(t.local_tax)} (10원 미만 버림)",
+        f"- 예상 수령액: {won(pay)} − {won(t.tax_total)} = {won(pay - t.tax_total)}",
+        "",
+        f"③ 아무것도 떼지 않는 경우: {won(pay)}",
         "",
         "예상액이에요. 실제 보험료는 공단이 정한 기준소득월액·보수월액과 상·하한, 비과세 금액에 따라 달라져요.",
-        "소득세와 지방소득세는 계산하지 않았어요. 가입 여부는 각 공단에서 최종 확인하세요.",
+        "①의 소득세(근로소득 간이세액표)는 계산하지 않았어요. 가입 여부는 각 공단에서 최종 확인하세요.",
+        "3.3%는 프리랜서 같은 사업소득에 쓰는 방식이에요. 알바에게 어느 방식이 맞는지는 알바랑이 정하지 않아요. "
+        "궁금하면 국세청(126)이나 고용노동부(1350)에 물어보세요.",
     ]
     if rate["note"]:
         out.append(rate["note"])
     out += [
         "근거: 국민연금법 제88조와 부칙, 국민건강보험법 시행령 제44조, 노인장기요양보험법 시행령 제4조, "
-        "고용보험 및 산업재해보상보험의 보험료징수 등에 관한 법률 시행령 제12조",
+        "고용보험 및 산업재해보상보험의 보험료징수 등에 관한 법률 시행령 제12조, 소득세법 제129조 제1항 제3호, 지방세법 제103조의13",
         "",
-        "이어서 할 수 있는 말: \"임금명세서에 이 공제 금액으로 발급해 줘\"",
+        "이어서 할 수 있는 말(사장님, 코드와 함께): \"민지 11월 임금명세서 4대보험 떼고 발급해 줘\" 또는 \"… 3.3% 떼고 발급해 줘\"",
     ]
     return "\n".join(out)
