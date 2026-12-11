@@ -652,18 +652,44 @@ def contract_notes(store, worker) -> list[str]:
     return notes
 
 
-def add_worker(ledger: Ledger, admin_code, name, hourly_wage, schedule, start_date,
+def resend(code, sentence: str) -> list[str]:
+    """빠진 값을 되물을 때 쓴다. 앞 대화를 기억하지 못하므로, 받은 값을 채운 문장을 통째로 다시 보내게 한다."""
+    return [
+        "",
+        "알바랑은 앞에서 한 말을 기억하지 못해요. 빠진 것만 따로 보내면 이어지지 않으니, "
+        "아래 문장의 ○ 자리를 채워 통째로 다시 보내 주세요.",
+        f"\"{str(code or '').strip().upper()} {sentence}\"",
+    ]
+
+
+def add_worker(ledger: Ledger, admin_code, name="", hourly_wage=0, schedule="", start_date="",
                end_date: str = "", duty: str = "") -> str:
     ctx = resolve(ledger, admin_code, need_worker=False)
     if ctx.role != "owner":
         raise UserError("직원 등록은 사장님의 관리 코드(G-로 시작)로만 할 수 있어요.")
     writable(ctx)
     nm = str(name or "").strip()
-    if not 1 <= len(nm) <= 20:
+    wage_txt = str(hourly_wage if hourly_wage is not None else "").strip()
+    sch, st = str(schedule or "").strip(), str(start_date or "").strip()
+    if nm and len(nm) > 20:
         raise UserError("직원 이름(별칭 가능)을 20자 안으로 알려 주세요.")
-    wage = check_wage(hourly_wage)
-    pattern = core.parse_pattern(schedule)
-    start = read_date(start_date, "근무 시작일")
+    wage = check_wage(hourly_wage) if wage_txt not in ("", "0") else None
+    pattern = core.parse_pattern(sch) if sch else None
+    start = read_date(st, "근무 시작일") if st else None
+    missing = [label for label, got in (("직원 이름", nm), ("시급", wage), ("근무 요일과 시각", pattern), ("근무 시작일", start)) if not got]
+    if missing:
+        got = [text for text in (
+            f"이름 {nm}" if nm else "", f"시급 {wage:,}원" if wage else "",
+            f"근무 {sch}" if pattern else "", f"시작일 {fmt_date(start)}" if start else "") if text]
+        out = [f"[직원 등록] 아직 등록하지 않았어요. {', '.join(missing)}이 빠졌어요."]
+        if got:
+            out.append(f"- 받은 것: {' · '.join(got)}")
+        out += resend(admin_code, "직원 등록해 줘. " + ", ".join([
+            nm or "○○(이름)", f"시급 {wage:,}원" if wage else "시급 ○○원",
+            sch if pattern else "○요일 ○시-○시(근무 요일과 시각)",
+            f"{start.isoformat()}부터" if start else "○월 ○일부터"]))
+        out.append("쉬는 시간이 있으면 근무 시각 뒤에 '휴게30'처럼 적고, 계약이 끝나는 날이 정해져 있으면 '○월 ○일까지'를 붙여 주세요.")
+        return "\n".join(out)
     end = read_date(end_date, "계약 종료일") if str(end_date or "").strip() else None
     if end and end < start:
         raise UserError("계약 종료일이 시작일보다 빨라요.")
@@ -1210,14 +1236,21 @@ def answer_change(ledger: Ledger, code, number, accept: bool = True, worker: str
 # 4. 근무 기록
 # ----------------------------------------------------------------------------
 
-def log_work(ledger: Ledger, code, date_text, time_text, worker: str = "") -> str:
+def log_work(ledger: Ledger, code, date_text="", time_text="", worker: str = "") -> str:
     ctx = resolve(ledger, code, worker)
     writable(ctx)
     w = ctx.worker
-    d = read_date(date_text, prefer="past")
+    d = read_date(date_text, prefer="past") if str(date_text or "").strip() else today()
     if d > today():
         raise UserError(f"{fmt_date(d)}은 아직 오지 않은 날이에요. 근무한 뒤에 기록해 주세요. 미리 바꿀 근무는 '근무 변경 요청'으로 해요.")
     t = str(time_text or "").strip()
+    if not t:
+        who = f"{w['name']} " if ctx.role == "owner" else ""
+        return "\n".join([
+            f"[근무 기록] 아직 기록하지 않았어요. {w['name']} 님의 {fmt_date(d)} 근무 시각이 빠졌어요.",
+            *resend(code, f"{who}{d.isoformat()}에 ○시부터 ○시까지 일했어"),
+            "쉬는 시간이 있었으면 '휴게 30분'을 붙이고, 나오지 않은 날이면 시각 대신 '결근했어'라고 해 주세요.",
+        ])
     claim: Shift | str = "absent" if t.replace(" ", "") in ("결근", "안나옴", "무단결근", "안나감") else core.parse_shift(t)
     day = build_days(ledger, w, d, d)[d]
     if not day.employed:

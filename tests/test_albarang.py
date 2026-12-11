@@ -849,3 +849,31 @@ def test_month_close_confirms_waiting_and_says_so(L):
     service.accept_logs(L, A, "2026-11-25", "", "민지")
     done = summary.month_close(L, A, "2026-11", True)
     assert "민지 명세서 발급" in done and "기록 확정, 명세서 발급 전 (임금 총액 779,625원)" in done
+
+
+# -- v1.8: 빠진 값을 되물을 때 통째로 다시 보낼 문장을 준다 ---------------------
+
+def test_add_worker_missing_values_gives_full_sentence(L):
+    A = codes(service.create_store(L, "달빛카페", False, 10))[0]
+    out = service.add_worker(L, A, "지수", 11_000, "수목금 14:00-19:00")
+    assert out.startswith("[직원 등록] 아직 등록하지 않았어요. 근무 시작일이 빠졌어요.")
+    assert "받은 것: 이름 지수 · 시급 11,000원 · 근무 수목금 14:00-19:00" in out
+    assert f'"{A} 직원 등록해 줘. 지수, 시급 11,000원, 수목금 14:00-19:00, ○월 ○일부터"' in out
+    assert "직원 0명" in service.my_page(L, A)                    # 등록되지 않았다
+    out = service.add_worker(L, A, start_date="2026-12-14")       # 빠진 값만 보낸 말
+    assert "직원 이름, 시급, 근무 요일과 시각이 빠졌어요" in out and "2026-12-14부터" in out
+    assert "○○(이름), 시급 ○○원" in out
+    out = service.add_worker(L, A, "지수", 11_000, "수목금 14:00-19:00", "2026-12-01")
+    assert "지수 님을 등록했어요" in out
+
+
+def test_log_work_missing_time_gives_full_sentence(L):
+    A = codes(service.create_store(L, "달빛카페", False, 10))[0]
+    W = codes(service.add_worker(L, A, "지수", 11_000, "월화수목금 14:00-19:00", "2026-11-02"))[0]
+    out = service.log_work(L, W, "2026-11-03")
+    assert "아직 기록하지 않았어요" in out and "근무 시각이 빠졌어요" in out
+    assert f'"{W} 2026-11-03에 ○시부터 ○시까지 일했어"' in out
+    out = service.log_work(L, A, "2026-11-03", "", "지수")
+    assert f'"{A} 지수 2026-11-03에 ○시부터 ○시까지 일했어"' in out
+    assert "근무 기록: 아직 없어요" in service.day_status(L, W, "2026-11-03")
+    assert "사장님 확인 대기" in service.log_work(L, W, "2026-11-03", "14:00-19:00")

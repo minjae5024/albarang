@@ -113,6 +113,12 @@ async def main() -> int:
                 ("answer_change", {"code": a, "worker": "민지"}, "[근무 변경 확정] 민지 · 2026-12-04(금) → 휴무"),
                 ("reissue_code", {"admin_code": a, "who": "준호"}, "새 초대 코드"),
                 ("my_page", {"code": _j}, "찾지 못했어요"),
+                # v1.8: 값이 빠지면 등록·기록하지 않고 통째로 다시 보낼 문장을 준다
+                ("add_worker", {"admin_code": a, "name": "지수", "hourly_wage": 11000, "schedule": "수목금 14:00-19:00"},
+                 "지수, 시급 11,000원, 수목금 14:00-19:00, ○월 ○일부터"),
+                ("add_worker", {"admin_code": a, "start_date": "2026-12-14"}, "직원 이름, 시급, 근무 요일과 시각이 빠졌어요"),
+                ("log_work", {"code": m, "date": "2026-11-18"}, "2026-11-18에 ○시부터 ○시까지 일했어"),
+                ("my_page", {"code": a}, "직원 2명"),
             ]
             for name, args, expect in steps:
                 o = text_of(await session.call_tool(name, args))

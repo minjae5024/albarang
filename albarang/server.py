@@ -167,9 +167,12 @@ def create_store(store_name: str, five_or_more: bool = False, payday: int = 10) 
 
 
 @tool("직원 등록")
-def add_worker(admin_code: str, name: str, hourly_wage: int, schedule: str, start_date: str,
+def add_worker(admin_code: str, name: str = "", hourly_wage: int = 0, schedule: str = "", start_date: str = "",
                end_date: str = "", duty: str = "") -> str:
     """사장이 알바의 근무 조건을 등록하고 그 알바에게 줄 초대 코드를 받는다.
+    이용자가 말하지 않은 값(이름, 시급, 근무 요일과 시각, 시작일)은 지어내거나 이용자에게 되묻지 말고 비워서(시급은 0) 부른다.
+    그러면 등록하지 않고, 빠진 것과 받은 값을 채워 통째로 다시 보낼 문장을 돌려준다. 알바랑은 앞 대화를 기억하지 못하므로
+    '다음 주 월요일부터, 휴게 없음'처럼 빠진 값만 보낸 말에도 말한 값만 넣어 부른다. 휴게는 말하지 않았으면 묻지 않는다.
 
     admin_code: 관리 코드(G-로 시작). name: 직원 이름(별칭 가능). hourly_wage: 시급(원).
     schedule: 근무 요일과 시각 '월수금 10:00-15:00 휴게30, 토 12:00-18:00 휴게30'(요일과 시각이 모두 필요).
@@ -274,11 +277,12 @@ def answer_change(code: str, number: int = 0, accept: bool = True, worker: str =
 # -- 근무 기록 ------------------------------------------------------------------
 
 @tool("근무 기록 남기기")
-def log_work(code: str, date: str, time: str, worker: str = "") -> str:
+def log_work(code: str, date: str = "", time: str = "", worker: str = "") -> str:
     """사장이나 알바가 실제 근무 시간(또는 결근)을 기록한다. 양쪽 기록이 같으면 확정되고, 다르면 이견으로 표시된다.
     같은 날 다시 기록하면 내 기록을 고친다. '오늘 10시부터 3시 반까지 일했어', '민지 25일은 15:30에 끝났어'에 쓴다.
+    이용자가 근무 시각을 말하지 않았으면 되묻지 말고 time을 비워서 부른다. 그러면 기록하지 않고 통째로 다시 보낼 문장을 돌려준다.
 
-    code: 관리 코드 또는 초대 코드. date: 근무한 날짜(YYYY-MM-DD 또는 '오늘', '어제', '월요일'처럼 말한 그대로).
+    code: 관리 코드 또는 초대 코드. date: 근무한 날짜(YYYY-MM-DD 또는 '오늘', '어제', '월요일'처럼 말한 그대로). 말하지 않았으면 비운다(오늘).
     time: 실제 근무 '10:00-15:30 휴게30'(휴게는 분), 결근이면 '결근'. worker: 직원 이름.
     """
     return service.log_work(ledger(), code, date, time, worker)
