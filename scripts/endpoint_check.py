@@ -2,7 +2,7 @@
 
 사용(PowerShell):
     $env:AGENTBUILDER_API_KEY = "빌더에서 발급한 API 키"
-    python scripts/endpoint_check.py https://albarang-agent-51adf7.agent.be-myagent.ai
+    python scripts/endpoint_check.py https://albarang-agent-b06f6a.agent.be-myagent.ai
 
 - 키는 환경 변수로만 받는다. 파일이나 화면에 남기지 않는다.
 - 경로(계산, 장부, 안내, 가드레일)마다 한 문장씩 보내 답이 응답의 어느 자리에 오는지,

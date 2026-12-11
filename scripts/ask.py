@@ -16,7 +16,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from endpoint_check import call, first_text, texts_in  # noqa: E402
 
 sys.stdout.reconfigure(encoding="utf-8")
-BASE = os.environ.get("ALBARANG_ENDPOINT", "https://albarang-agent-51adf7.agent.be-myagent.ai")
+BASE = os.environ.get("ALBARANG_ENDPOINT", "https://albarang-agent-b06f6a.agent.be-myagent.ai")
 
 
 def ask(key: str, text: str) -> None:
