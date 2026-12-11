@@ -4,7 +4,7 @@ from datetime import date
 
 import pytest
 
-from albarang import core, demo, service
+from albarang import core, demo, service, summary
 from albarang.core import Shift, UserError
 from albarang.db import Ledger, normalize_code
 
@@ -93,6 +93,50 @@ def test_read_plan():
     assert generic and core.pattern_minutes(p) == 840
     p, generic, _ = service.read_plan("주말 12:00-18:00 휴게30")
     assert not generic and core.pattern_minutes(p) == 660
+
+
+def test_read_plan_days_and_clock_without_weekdays():
+    """'주 4일 17:00-22:00'처럼 요일 없이 일수와 시각만 말해도 읽는다."""
+    plan = service.read_plan("주4일 17:00-22:00")
+    p, generic, label = plan
+    assert plan.anyday and not generic and len(p) == 4 and core.pattern_minutes(p) == 1200
+    assert label == "주 4일 × 17:00-22:00 (휴게 없음, 일한 시간 5시간)"
+    plan = service.read_plan("주3일 22:00-06:00")
+    assert plan.anyday and core.pattern_minutes(plan[0]) == 1440 and all(sh.night == 480 for sh in plan[0].values())
+    assert service.read_plan("17:00-22:00 주 4일").anyday
+    assert core.pattern_minutes(service.read_plan("평일 주 4일 17:00-22:00 휴게30")[0]) == 1080
+    # 요일이 일수와 맞으면 요일대로, 시간 수만 있으면 예전처럼
+    plan = service.read_plan("주 5일 월~금 9:00-18:00 휴게60")
+    assert not plan.anyday and sorted(plan[0]) == [0, 1, 2, 3, 4]
+    assert not service.read_plan("주3일 5시간").anyday and service.read_plan("주3일 5시간")[1]
+    assert not service.read_plan("월수금 10:00-15:30 휴게30").anyday
+
+
+def test_quick_calc_days_and_clock():
+    out = service.quick_calc(11_000, "주3일 22:00-06:00", True, 2026)
+    assert "야간근로 가산: 24시간 × 11,000원 × 50% = 132,000원" in out
+    assert "한 주 448,800원" in out and "요일은 받지 않아 주 3일로만 계산했어요." in out
+    assert "요일 일한 시간" not in out                      # 받지 않은 요일 이름을 붙이지 않는다
+    small = service.quick_calc(10_030, "주4일 17:00-22:00", False, 2026)
+    assert "한 주 240,720원" in small and "야간근로 가산" not in small
+
+
+def _said(text: str) -> list[str]:
+    last = [ln for ln in text.split("\n") if ln.startswith("이어서 할 수 있는 말")][-1]
+    return re.findall(r'"([^"]+)"', last)
+
+
+def test_next_words_work_without_memory():
+    """코드 없는 계산의 '이어서 할 말'은 앞 대화 없이 그 문장만으로 계산할 수 있어야 한다."""
+    said = _said(service.quick_calc(12_000, "주 15시간", False, 2026))
+    assert said[0] == "시급 12,000원인데 주 15시간에서 주 14시간으로 줄이면 어떻게 돼?"
+    assert said[1] == "월급 938,520원이고 주 15시간 일해. 4대보험으로 얼마나 빠져?"
+    assert "주휴수당: 0원" in service.compare_plans(12_000, "주 15시간", "주 14시간", False, 2026)
+    assert "938,520원" in summary.estimate_deductions(938_520, "주 15시간", 2026)
+    assert "주 15시간으로 늘리면" in _said(service.quick_calc(12_000, "주 14시간", False, 2026))[0]
+    for text in (service.compare_plans(10_320, "주 15시간", "주 14시간", False, 2026), service.check_eligibility("주3일 5시간")):
+        for phrase in _said(text):
+            assert "이 조건" not in phrase
 
 
 def test_normalize_code():

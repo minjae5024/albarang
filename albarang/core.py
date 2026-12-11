@@ -420,8 +420,10 @@ class Estimate:
     notes: list[str] = field(default_factory=list)
 
 
-def estimate(wage: int, pattern: dict[int, Shift], five_plus: bool, year: int, generic: bool = False) -> Estimate:
-    """generic=True면 요일·시각 없이 시간 수만 받은 것이라 연장·야간·휴게는 보지 않는다."""
+def estimate(wage: int, pattern: dict[int, Shift], five_plus: bool, year: int, generic: bool = False,
+             anyday: bool = False) -> Estimate:
+    """generic=True면 요일·시각 없이 시간 수만 받은 것이라 연장·야간·휴게는 보지 않는다.
+    anyday=True면 시각은 받았지만 요일은 받지 않은 것('주 4일 17:00-22:00')이라 요일 이름을 붙이지 않는다."""
     e = Estimate(wage, pattern, five_plus)
     e.weekly_minutes = pattern_minutes(pattern)
     e.base = pay_for(e.weekly_minutes, wage)
@@ -452,10 +454,16 @@ def estimate(wage: int, pattern: dict[int, Shift], five_plus: bool, year: int, g
     w = wage_issue(wage, year)
     if w:
         e.notes.append(w)
-    for d, sh in pattern.items():
-        b = break_issue(sh)
+    if anyday:
+        b = break_issue(next(iter(pattern.values())))
         if b:
-            e.notes.append(f"{WEEKDAYS[d]}요일 {b}")
+            e.notes.append(b)
+        e.notes.append(f"요일은 받지 않아 주 {len(pattern)}일로만 계산했어요.")
+    else:
+        for d, sh in pattern.items():
+            b = break_issue(sh)
+            if b:
+                e.notes.append(f"{WEEKDAYS[d]}요일 {b}")
     if not five_plus and (e.over_min or e.night_min):
         e.notes.append(
             "상시 5인 미만 사업장은 연장·야간 가산수당 규정이 적용되지 않아 가산 없이 계산했어요(일한 시간만큼의 시급은 포함)."

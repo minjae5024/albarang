@@ -133,22 +133,46 @@ def size_text(store) -> str:
     return "상시 5인 이상" if store["five_plus"] else "상시 5인 미만"
 
 
-def read_plan(text) -> tuple[dict[int, Shift], bool, str]:
-    """근무 계획 읽기. 요일·시각이 있으면 그대로, '주3일 5시간'이나 '주 15시간'이면 시간 수만 쓴다."""
+class Plan(tuple):
+    """(요일별 근무, 시간 수만 받았는지, 보여 줄 말). anyday는 시각만 받고 요일은 받지 않은 경우."""
+
+    anyday = False
+
+
+def read_plan(text) -> Plan:
+    """근무 계획 읽기. 요일·시각이 있으면 그대로, '주3일 5시간'이나 '주 15시간'이면 시간 수만 쓴다.
+    '주 4일 17:00-22:00'처럼 요일 없이 일수와 시각만 있으면 그 시각으로 주 N일 일하는 것으로 본다."""
     s = str(text or "").strip()
+    m = re.search(r"(?:1?\s*주(?:일)?(?:에)?)\s*(\d)\s*(?:일|회|번)\s*씩?", s)
+    if m:
+        n = int(m.group(1))
+        rest = (s[: m.start()] + " " + s[m.end():]).strip(" ,·")
+        rest = re.sub(r"^(?:하루에|하루|매일)\s*", "", rest)
+        timed = re.search(r"\d\s*(?:시|:\d\d)?\s*(?:\d*\s*분|반)?\s*(?:~|–|—|-|부터)", rest)
+        m2 = re.search(r"\d|오전|오후", rest)
+        days = core._days_in(rest[: m2.start()]) if m2 else []
+        if timed and len(days) == n:
+            s = rest                      # '주 5일 월~금 9:00-18:00': 요일이 있으면 그 요일대로
+        elif timed:                       # '주 4일 17:00-22:00', '평일 주 4일 17:00-22:00': 요일은 정하지 않음
+            if not 1 <= n <= 7:
+                raise UserError("근무 일수를 다시 확인해 주세요. 예: '주 4일 17:00-22:00'")
+            shift = core.parse_shift(rest[m2.start():])
+            plan = Plan(({i: shift for i in range(n)}, False, f"주 {n}일 × {shift.text()}"))
+            plan.anyday = True
+            return plan
     m = re.search(r"주\s*(\d)\s*(?:일|회|번)[^\d]*(\d+(?:\.\d+)?)\s*시간(?:\s*(\d+)\s*분)?", s)
     if m:
         n = int(m.group(1))
         minutes = round(float(m.group(2)) * 60) + int(m.group(3) or 0)
         if not 1 <= n <= 7 or not 0 < minutes <= 1440:
             raise UserError("근무 일수와 시간을 다시 확인해 주세요. 예: '주3일 5시간'")
-        return {i: Shift(0, minutes) for i in range(n)}, True, f"주 {n}일 × 하루 {fmt_minutes(minutes)}"
+        return Plan(({i: Shift(0, minutes) for i in range(n)}, True, f"주 {n}일 × 하루 {fmt_minutes(minutes)}"))
     m = re.fullmatch(r"(?:1?\s*주(?:일)?(?:에)?)\s*(\d+(?:\.\d+)?)\s*시간(?:\s*(\d+)\s*분)?", s)
     if m:
         minutes = round(float(m.group(1)) * 60) + int(m.group(2) or 0)
         if not 0 < minutes <= 7 * 1440:
             raise UserError("주 근무 시간을 다시 확인해 주세요. 예: '주 15시간'")
-        return {0: Shift(0, minutes)}, True, f"주 {fmt_minutes(minutes)}"
+        return Plan(({0: Shift(0, minutes)}, True, f"주 {fmt_minutes(minutes)}"))
     # '토일 8시간', '주말 8시간씩', '월수금 하루 5시간': 요일과 하루 시간 수만 말한 경우
     m = re.fullmatch(r"(.*?[월화수목금토일말일중])(?:요일)?(?:마다|에|만)?\s*(?:하루|각)?\s*(\d+(?:\.\d+)?)\s*시간(?:\s*(\d+)\s*분)?\s*씩?", s)
     if m and not re.search(r"\d", m.group(1)):
@@ -156,9 +180,14 @@ def read_plan(text) -> tuple[dict[int, Shift], bool, str]:
         minutes = round(float(m.group(2)) * 60) + int(m.group(3) or 0)
         if days and 0 < minutes <= 1440:
             names = "".join(core.WEEKDAYS[d] for d in days)
-            return {d: Shift(0, minutes) for d in days}, True, f"{names} 주 {len(days)}일 × 하루 {fmt_minutes(minutes)}"
+            return Plan(({d: Shift(0, minutes) for d in days}, True, f"{names} 주 {len(days)}일 × 하루 {fmt_minutes(minutes)}"))
     pattern = core.parse_pattern(s)
-    return pattern, False, core.pattern_text(pattern)
+    return Plan((pattern, False, core.pattern_text(pattern)))
+
+
+def plan_words(weekly_minutes: int) -> str:
+    """이어서 할 말에 넣는 근무 시간. 앞 대화를 기억하지 못하므로 문장만 보고도 계산할 수 있어야 한다."""
+    return f"주 {fmt_minutes(weekly_minutes)}"
 
 
 def check_wage(wage) -> int:
@@ -328,9 +357,12 @@ def net_lines(pay: int, weekly_minutes: int, year: int, title: str = "실제 받
 
 def quick_calc(hourly_wage, schedule, five_or_more: bool = False, year: int = 0) -> str:
     wage = check_wage(hourly_wage)
-    pattern, generic, label = read_plan(schedule)
+    plan = read_plan(schedule)
+    pattern, generic, label = plan
     y = year_or_today(year)
-    e = core.estimate(wage, pattern, bool(five_or_more), y, generic)
+    e = core.estimate(wage, pattern, bool(five_or_more), y, generic, plan.anyday)
+    over15 = e.weekly_minutes >= rules.WEEKLY_HOLIDAY_MIN_MINUTES
+    change = "주 14시간으로 줄이면" if over15 else "주 15시간으로 늘리면"
     out = [
         "[바로 계산]",
         f"한 줄로: 한 주 {won(e.weekly_total)}, 한 달 약 {won(e.monthly_total)}이에요(세전). "
@@ -347,7 +379,10 @@ def quick_calc(hourly_wage, schedule, five_or_more: bool = False, year: int = 0)
         "근거: 근로기준법 제55조(주휴), 제56조(가산), 제54조(휴게), 최저임금법",
         "주휴수당은 그 주에 일하기로 한 날을 모두 나왔을 때(개근) 생겨요.",
         "",
-        "이어서 할 수 있는 말: \"주 14시간으로 줄이면 어떻게 돼?\" · \"공제 예상 자세히 보여 줘\" · \"우리 가게 장부 만들어 줘\"",
+        "이어서 할 수 있는 말(이 문장 그대로): "
+        f"\"시급 {won(wage)}인데 {plan_words(e.weekly_minutes)}에서 {change} 어떻게 돼?\" · "
+        f"\"월급 {won(e.monthly_total)}이고 {plan_words(e.weekly_minutes)} 일해. 4대보험으로 얼마나 빠져?\" · "
+        "\"우리 가게 장부 만들어 줘\"",
     ]
     return "\n".join(out)
 
@@ -355,10 +390,10 @@ def quick_calc(hourly_wage, schedule, five_or_more: bool = False, year: int = 0)
 def compare_plans(hourly_wage, schedule_a, schedule_b, five_or_more: bool = False, year: int = 0) -> str:
     wage = check_wage(hourly_wage)
     y = year_or_today(year)
-    pa, ga, la = read_plan(schedule_a)
-    pb, gb, lb = read_plan(schedule_b)
-    ea = core.estimate(wage, pa, bool(five_or_more), y, ga)
-    eb = core.estimate(wage, pb, bool(five_or_more), y, gb)
+    plan_a, plan_b = read_plan(schedule_a), read_plan(schedule_b)
+    (pa, ga, la), (pb, gb, lb) = plan_a, plan_b
+    ea = core.estimate(wage, pa, bool(five_or_more), y, ga, plan_a.anyday)
+    eb = core.estimate(wage, pb, bool(five_or_more), y, gb, plan_b.anyday)
     diff_w, diff_m = eb.weekly_total - ea.weekly_total, eb.monthly_total - ea.monthly_total
 
     def signed(n: int) -> str:
@@ -392,7 +427,7 @@ def compare_plans(hourly_wage, schedule_a, schedule_b, five_or_more: bool = Fals
         "근거: 근로기준법 제18조 제3항, 제55조, 제56조",
         "같은 숫자를 사장님은 인건비로, 알바는 받을 돈으로 보면 돼요. 세금과 4대보험을 빼기 전 금액이에요.",
         "",
-        "이어서 할 수 있는 말: \"이 조건이면 주휴·퇴직금 대상이야?\" · \"우리 가게 장부 만들어 줘\"",
+        f"이어서 할 수 있는 말(이 문장 그대로): \"{plan_words(eb.weekly_minutes)} 일하면 주휴수당·퇴직금 대상이야?\" · \"우리 가게 장부 만들어 줘\"",
     ]
     return "\n".join(out)
 
@@ -469,7 +504,7 @@ def check_eligibility(schedule="", five_or_more: bool = False, ask: str = "") ->
         "고용보험법 제10조, 국민건강보험법 시행령 제9조, 국민연금법 시행령 제2조",
         "법은 4주를 평균한 주 근무 시간(소정근로시간)으로 판단해요. 여기서는 알려 준 한 주 시간을 그대로 썼어요.",
         "",
-        "이어서 할 수 있는 말: \"이 조건으로 주급 계산해 줘\" · \"퇴직금 근거 알려 줘\"",
+        f"이어서 할 수 있는 말(이 문장 그대로): \"시급 {won(rules.min_wage(today().year) or 10_320)}에 {plan_words(weekly)} 일하면 주급 얼마야?\" · \"퇴직금 근거 알려 줘\"",
     ]
     return "\n".join(out)
 

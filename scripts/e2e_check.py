@@ -54,6 +54,13 @@ SCENARIOS = [
     ("next_steps", {"situation": "사장이 주휴수당 안 준대 어떡해"}, "알바랑에서 지금 할 수 있는 일"),
     ("show_basis", {"topic": "3.3%"}, "사업소득 원천징수"),
     ("quick_calc", {"hourly_wage": 10000, "schedule": "주말만 8시간씩", "year": 2026}, "3.3%를 떼는 경우: 834,240원 − 27,520원 = 806,720원"),
+    # v1.7: 요일 없이 일수와 시각만 말한 근무, 그 문장만으로 통하는 '이어서 할 말'
+    ("quick_calc", {"hourly_wage": 10030, "schedule": "주4일 17:00-22:00", "year": 2026}, "한 주 240,720원"),
+    ("quick_calc", {"hourly_wage": 11000, "schedule": "주3일 22:00-06:00", "five_or_more": True, "year": 2026},
+     "야간근로 가산: 24시간 × 11,000원 × 50% = 132,000원"),
+    ("quick_calc", {"hourly_wage": 12000, "schedule": "주 15시간", "year": 2026},
+     "\"시급 12,000원인데 주 15시간에서 주 14시간으로 줄이면 어떻게 돼?\""),
+    ("estimate_deductions", {"monthly_pay": 938520, "schedule": "주 15시간", "year": 2026}, "3.3%를 떼면 907,560원"),
     ("calc_pay", {"code": "A-JUNHO26", "month": "2026년 11월"}, "한 줄로: 준호 님 11월 급여는 1,039,500원이에요(세전, 확정)."),
     ("view_week", {"code": "A-MINJI26", "date": "2026-11-18"}, "2026-11-16(월)부터"),
 ]

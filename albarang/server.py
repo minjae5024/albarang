@@ -87,7 +87,8 @@ def quick_calc(hourly_wage: int, schedule: str, five_or_more: bool = False, year
     """가게 장부 없이 시급과 근무 시간만으로 한 주 급여(기본급, 주휴수당, 연장·야간 가산)와 한 달 환산액을 계산한다.
     '시급 얼마에 주 며칠 몇 시간 일하면 얼마야?', '주휴수당 얼마야?' 같은 질문에 쓴다.
 
-    hourly_wage: 시급(원). schedule: 근무 요일과 시각 '월수금 10:00-15:00 휴게30', 모르면 '주3일 5시간' 또는 '주 15시간'.
+    hourly_wage: 시급(원). schedule: 근무 요일과 시각 '월수금 10:00-15:00 휴게30'. 요일 없이 일수와 시각만 알면 '주4일 17:00-22:00',
+    시각을 모르면 '주3일 5시간' 또는 '주 15시간'.
     five_or_more: 상시 근로자 5인 이상 사업장이면 true(가산수당 적용). 모르면 false.
     year: 기준 연도(최저임금 비교용). 비우면 올해.
     """
@@ -99,7 +100,7 @@ def compare_plans(hourly_wage: int, schedule_a: str, schedule_b: str, five_or_mo
     """두 근무 계획의 급여와 주휴수당 발생 여부를 비교한다.
     '주 14시간으로 줄이면 어떻게 돼?', '하루 더 일하면 얼마 더 받아?' 같은 질문에 쓴다. 저장하지 않는다.
 
-    schedule_a: 지금 계획. schedule_b: 바꿀 계획. 둘 다 '월수금 10:00-15:00 휴게30', '주3일 5시간', '주 14시간' 형식.
+    schedule_a: 지금 계획. schedule_b: 바꿀 계획. 둘 다 '월수금 10:00-15:00 휴게30', '주4일 17:00-22:00', '주3일 5시간', '주 14시간' 형식.
     """
     return service.compare_plans(hourly_wage, schedule_a, schedule_b, five_or_more, year)
 
@@ -110,7 +111,7 @@ def check_eligibility(schedule: str = "", five_or_more: bool = False, ask: str =
     '주휴수당 받을 수 있어?', '4대보험 들어야 해?', '퇴직금 대상이야?' 같은 질문에 쓴다.
     근무 시간을 말하지 않았어도 schedule을 비우고 부른다. 그러면 받을 수 있는 기준을 먼저 알려 준다.
 
-    schedule: '월수금 10:00-15:00 휴게30', '주3일 5시간', '주 15시간' 형식. 모르면 비운다.
+    schedule: '월수금 10:00-15:00 휴게30', '주4일 17:00-22:00', '주3일 5시간', '주 15시간' 형식. 모르면 비운다.
     ask: 이용자가 물어본 것. 주휴, 퇴직금, 가산, 연차, 고용보험, 건강보험, 국민연금, 4대보험 중 하나. 그 답을 맨 위에 보여 준다.
     """
     return service.check_eligibility(schedule, five_or_more, ask)
