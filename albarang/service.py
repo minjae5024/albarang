@@ -1360,7 +1360,8 @@ def accept_logs(ledger: Ledger, code, date_text: str = "", month: str = "", work
         out.append("")
         out.append("이견이 있는 날은 한꺼번에 맞추지 않았어요: " + ", ".join(fmt_date(d) for d in skipped))
         out.append(f"그날 기록을 상대 것으로 맞추려면 날짜를 짚어 말해 주세요. 예: \"{skipped[0].isoformat()} 기록은 상대 기록으로 맞출게\"")
-    months = sorted({(d.year, d.month) for d, _, _ in done} or {(targets[0].year, targets[0].month)})
+    ref_days = [d for d, _, _ in done] or skipped or [today()]
+    months = sorted({(d.year, d.month) for d in ref_days})
     out += ["", f"이어서 할 수 있는 말(코드와 함께): \"{months[-1][1]}월 급여 계산해 줘\""]
     return "\n".join(out)
 

@@ -418,14 +418,17 @@ def store_summary(admin_code: str, month: str = "") -> str:
     return summary.store_summary(ledger(), admin_code, month)
 
 
-@tool("월말 마감 점검", read_only=True)
-def month_close(admin_code: str, month: str = "") -> str:
-    """사장이 한 달 마감 상태를 한 번에 점검한다. 직원별 확정 여부, 확인 대기·이견·기록 없는 날, 명세서 발급 여부와 남은 일을 순서대로 알려 준다.
-    '이번 달 마감해 줘', '마감 점검', '월급 정산 전에 뭐 남았어?'에 쓴다.
+@tool("월말 마감")
+def month_close(admin_code: str, month: str = "", confirm: bool = False) -> str:
+    """사장이 한 달 마감을 한 번에 본다. 직원별 확정 여부, 확인 대기·이견·기록 없는 날, 명세서 발급 여부와 남은 일을 순서대로 알려 준다.
+    '마감 점검해 줘', '월급 정산 전에 뭐 남았어?'처럼 상태만 물으면 confirm은 false다(장부를 바꾸지 않는다).
+    '마감해 줘', '마감 진행해 줘'처럼 마감을 시키면 confirm을 true로 넣는다. 그러면 알바가 남기고 사장 확인을 기다리던 기록을 확정하고,
+    무엇을 확정했는지와 남은 일을 함께 알려 준다. 이견은 대신 맞추지 않고 명세서도 대신 발급하지 않는다.
 
     admin_code: 관리 코드(G-로 시작). month: 마감할 달. YYYY-MM 또는 '이번 달', '지난달', '11월'. 비우면 이번 달.
+    confirm: 확인 대기 기록을 확정할지.
     """
-    return summary.month_close(ledger(), admin_code, month)
+    return summary.month_close(ledger(), admin_code, month, confirm)
 
 
 @tool("실제 받는 돈 예상(4대보험·3.3%)", read_only=True)

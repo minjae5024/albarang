@@ -74,12 +74,33 @@ def store_summary(ledger: Ledger, admin_code, month) -> str:
     return "\n".join(out)
 
 
-def month_close(ledger: Ledger, admin_code, month) -> str:
+def month_close(ledger: Ledger, admin_code, month, confirm: bool = False) -> str:
+    """confirm이면 사장이 아직 확인하지 않은 알바 기록(확인 대기)을 확정한 뒤 점검한다.
+    이견은 대신 맞추지 않고, 명세서도 대신 발급하지 않는다. 무엇을 확정했는지 답 첫머리에 적는다."""
     y, m = service.read_month(month)
     store, workers = _owner(ledger, admin_code, "월말 마감 점검")
     first, last = core.month_bounds(y, m)
     key = f"{y:04d}-{m:02d}"
-    out = [f"[월말 마감 점검] {store['name']} · {y}년 {m}월"]
+    confirmed: list[str] = []
+    if confirm:
+        if store["readonly"]:
+            raise UserError(
+                "이 가게는 읽기 전용 데모 가게라 기록을 확정할 수 없어요. \"마감 점검해 줘\"로 상태만 보거나, "
+                "'연습용 가게 만들어 줘'로 같은 내용이 든 가게를 새로 만들어 해 보세요."
+            )
+        start, _ = core.calc_range(y, m)          # 주휴 계산에 드는 앞 달 끝 주까지 본다
+        with ledger.tx():
+            for w in workers:
+                for row in ledger.logs(w["id"], start, last):
+                    theirs, mine = service.claim_from(row["worker_claim"]), service.claim_from(row["owner_claim"])
+                    if mine is None and theirs is not None:
+                        d = date.fromisoformat(row["day"])
+                        ledger.set_claim(w["id"], d, "owner", theirs, accepted=True)
+                        confirmed.append(f"- {w['name']} {fmt_date(d)} 확정: {service.claim_text(theirs)}")
+    out = [f"[월말 마감{'' if confirm else ' 점검'}] {store['name']} · {y}년 {m}월"]
+    if confirm:
+        out += [f"이번에 확정한 기록 {len(confirmed)}건 (알바가 남기고 사장님 확인을 기다리던 기록)",
+                *(confirmed or ["- 없어요. 확인을 기다리던 기록이 없었어요."]), "", "지금 상태"]
     todo: list[str] = []
     ready = 0
     for w in workers:

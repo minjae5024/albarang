@@ -89,7 +89,8 @@ async def main() -> int:
             out = text_of(await session.call_tool("practice_store", {}))
             a, m, _j = re.findall(r"[GA]-[A-Z0-9]{6}", out)[:3]
             steps = [
-                ("accept_logs", {"code": a, "month": "2026-11", "worker": "민지"}, "2026-11-30(월) 확정"),
+                ("month_close", {"admin_code": a, "month": "2026-11", "confirm": True}, "- 민지 2026-11-30(월) 확정"),
+                ("accept_logs", {"code": a, "month": "2026-11", "worker": "민지"}, "이견이 있는 날은 한꺼번에 맞추지 않았어요"),
                 ("accept_logs", {"code": a, "date": "2026-11-25", "worker": "민지"}, "알바 기록에 맞췄어요"),
                 ("calc_pay", {"code": m, "month": "2026-11"}, "779,625원"),
                 ("issue_payslip", {"admin_code": a, "month": "2026-11", "worker": "민지",

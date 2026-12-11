@@ -785,3 +785,23 @@ def test_owner_answers_without_name(L):
     with pytest.raises(UserError):
         service.answer_change(L, A, 1, True)                        # 번호만으로는 어느 직원인지 알 수 없다
     assert "[근무 변경 확정] 준호" in service.answer_change(L, A, 1, True, "준호")
+
+
+def test_month_close_confirms_waiting_and_says_so(L):
+    with pytest.raises(UserError):
+        summary.month_close(L, demo.DEMO_ADMIN, "2026-11", True)        # 읽기 전용 데모는 확정하지 않는다
+    A, M, _ = codes(demo.practice_store(L))[:3]
+    before = summary.month_close(L, A, "2026-11")
+    assert before.startswith("[월말 마감 점검]") and "확인 대기 1건" in before and "임시 666,750원" in before
+    out = summary.month_close(L, A, "지난달", True)
+    lines = out.split("\n")
+    assert lines[0].startswith("[월말 마감] 카페 봄 (연습용) · 2026년 11월")
+    assert lines[1].startswith("이번에 확정한 기록 1건") and lines[2].startswith("- 민지 2026-11-30(월) 확정: 10:00-15:30")
+    assert "확인 대기" not in out.split("지금 상태")[1].split("남은 일")[0]
+    assert "이견 1건" in out and "임시 719,250원" in out and "마감 완료 1명 / 전체 2명" in out
+    assert "민지 2026-11-30(월) 상대 기록을 받아들임" in audit.view_history(L, A, "", "2026-11-30")
+    again = summary.month_close(L, A, "2026-11", True)
+    assert "이번에 확정한 기록 0건" in again and "확인을 기다리던 기록이 없었어요" in again
+    service.accept_logs(L, A, "2026-11-25", "", "민지")
+    done = summary.month_close(L, A, "2026-11", True)
+    assert "민지 명세서 발급" in done and "기록 확정, 명세서 발급 전 (임금 총액 779,625원)" in done
