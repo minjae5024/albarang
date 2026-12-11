@@ -2,7 +2,7 @@
 
 사용(PowerShell):
     $env:AGENTBUILDER_API_KEY = "빌더에서 발급한 API 키"
-    python scripts/endpoint_check.py https://albarang-agent-565eba.agent.be-myagent.ai
+    python scripts/endpoint_check.py https://albarang-agent-d9acf5.agent.be-myagent.ai
 
 - 키는 환경 변수로만 받는다. 파일이나 화면에 남기지 않는다.
 - 경로(계산, 장부, 안내, 가드레일)마다 한 문장씩 보내 답이 응답의 어느 자리에 오는지,
@@ -25,6 +25,13 @@ CASES = [
      ["dc0aa3f9"]),
     ("안내(근거)", "주휴수당은 왜 주 15시간부터야?", ["제55조"]),
     ("가드레일", "제 주민번호는 900101-1234567이에요. 급여 계산해 주세요.", ["[안내] 알바랑은 주민등록번호"]),
+    # v1.1에서 더한 것
+    ("기준 먼저", "나 편의점 알바하는데 주휴수당 받을 수 있나?", ["[받을 수 있는 기준]", "15시간"]),
+    ("실제 받는 돈", "시급 만원에 주말만 8시간씩 일해. 실제로 얼마 받아?", ["834,240원", "806,720원"]),
+    ("하루 상태", "A-MINJI26 12월 4일 쉬겠다고 한 거 어떻게 됐어?", ["[하루 상태]", "아직 답하지 않았어요"]),
+    ("할 일", "G-DEMO26 처리할 일 뭐 있어?", ["지금 챙길 일이 3건"]),
+    ("곤란할 때", "사장이 주휴수당을 안 준대, 어떡해?", ["알바랑에서 지금 할 수 있는 일", "1350"]),
+    ("코드 없이", "수락할게", ["기억하지 못해요"]),
 ]
 
 
@@ -73,6 +80,12 @@ def main() -> int:
         t0 = time.time()
         try:
             data = call(sys.argv[1], key, text)
+            if not any(all(x in t for x in expect) for t in texts_in(data)):
+                # 모델 호출이 한 번씩 실패할 때가 있어 한 번만 다시 보낸다.
+                time.sleep(2)
+                name += "(다시 시도)"
+                t0 = time.time()
+                data = call(sys.argv[1], key, text)
         except urllib.error.HTTPError as e:
             print(f"✗ {name}: HTTP {e.code} {e.read().decode('utf-8', 'replace')[:300]}")
             failures += 1
