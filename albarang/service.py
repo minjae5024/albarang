@@ -1103,11 +1103,30 @@ def propose_change(ledger: Ledger, code, date_text, change, worker: str = "", re
 
 
 def answer_change(ledger: Ledger, code, number, accept: bool = True, worker: str = "") -> str:
-    ctx = resolve(ledger, code, worker)
+    ctx = resolve(ledger, code, worker, need_worker=False)
     writable(ctx)
-    w = ctx.worker
     digits = re.sub(r"\D", "", str(number or ""))
-    if not digits or int(digits) == 0:
+    has_no = bool(digits) and int(digits) != 0
+    if ctx.worker is None:
+        # 사장이 직원 이름 없이 말했다. 번호는 직원마다 따로 매기므로, 번호가 없을 때만 답할 요청을 찾아 준다.
+        workers = ledger.workers(ctx.store["id"])
+        if not workers:
+            raise UserError("아직 등록된 직원이 없어요. 먼저 직원을 등록해 주세요.")
+        if has_no:
+            raise UserError("어느 직원의 변경 요청인지 이름을 알려 주세요. 등록된 직원: " + ", ".join(x["name"] for x in workers))
+        found = [(x, c) for x in workers for c in ledger.changes(x["id"], status="pending") if c["proposer"] != ctx.role]
+        if not found:
+            return f"[근무 변경] {ctx.me_subj} 답할 변경 요청이 없어요."
+        if len(found) > 1:
+            lines = [f"[근무 변경] {ctx.me_subj} 답할 요청이 {len(found)}건이에요. 직원 이름과 번호를 짚어 말해 주세요."]
+            for x, c in found:
+                what = claim_text(claim_shift(c["shift"])) if c["shift"] else "휴무"
+                lines.append(f"- {x['name']} {c['no']}번: {fmt_date(date.fromisoformat(c['day']))} → {what}")
+            lines += ["", f"말하기(코드와 함께): \"{found[0][0]['name']} 변경 요청 {found[0][1]['no']}번 수락할게\""]
+            return "\n".join(lines)
+        ctx.worker, digits, has_no = found[0][0], str(found[0][1]["no"]), True
+    w = ctx.worker
+    if not has_no:
         # 번호를 말하지 않았으면 내가 답할 요청이 하나뿐일 때 그 요청으로 본다.
         waiting = [c for c in ledger.changes(w["id"], status="pending") if c["proposer"] != ctx.role]
         if not waiting:
@@ -1553,7 +1572,11 @@ def view_payslip(ledger: Ledger, code, month, worker: str = "") -> str:
 
 
 def check_received(ledger: Ledger, invite_code, month, received_amount) -> str:
-    y, m = read_month(month)
+    if str(month or "").strip():
+        y, m = read_month(month)
+    else:                               # 어느 달분인지 말하지 않았으면 지난달분으로 본다(임금은 다음 달에 들어온다)
+        t = today()
+        y, m = core.shift_month(t.year, t.month, -1)
     ctx = resolve(ledger, invite_code)
     if ctx.role != "worker":
         raise UserError("받은 금액 대조는 알바의 초대 코드(A-로 시작)로 해요.")

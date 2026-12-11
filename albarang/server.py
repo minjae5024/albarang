@@ -243,7 +243,8 @@ def draft_contract(code: str, worker: str = "") -> str:
 def view_week(code: str, date: str = "", worker: str = "") -> str:
     """한 주(월~일)의 예정 근무, 합의한 변경, 근무 기록 상태, 대기 중인 변경 요청과 예상 주급을 본다.
 
-    code: 관리 코드 또는 초대 코드. date: 그 주에 드는 날짜(YYYY-MM-DD 또는 '다음 주 월요일'처럼 말한 그대로), 비우면 이번 주. worker: 직원 이름.
+    code: 관리 코드 또는 초대 코드. date: 그 주에 드는 날짜(YYYY-MM-DD) 또는 '다음 주', '지난주', '12월 4일'처럼 말한 그대로. 비우면 이번 주.
+    worker: 직원 이름.
     """
     return service.view_week(ledger(), code, date, worker)
 
@@ -338,11 +339,12 @@ def view_payslip(code: str, month: str = "", worker: str = "") -> str:
 
 
 @tool("받은 금액 대조", read_only=True)
-def check_received(invite_code: str, month: str, received_amount: int) -> str:
+def check_received(invite_code: str, received_amount: int, month: str = "") -> str:
     """알바가 실제 받은 금액을 임금명세서(없으면 근무 기록으로 계산한 금액)와 대조해 차액과 확인할 항목을 알려 준다.
     '70만 원 들어왔는데 맞아?', '명세서보다 적게 들어왔어'에 쓴다.
 
-    invite_code: 초대 코드(A-로 시작). month: 임금을 계산한 달. YYYY-MM 또는 '지난달', '11월'. received_amount: 받은 금액(원).
+    invite_code: 초대 코드(A-로 시작). received_amount: 받은 금액(원).
+    month: 임금을 계산한 달. YYYY-MM 또는 '지난달', '11월'. 말하지 않았으면 비운다(지난달분으로 본다).
     """
     return service.check_received(ledger(), invite_code, month, received_amount)
 

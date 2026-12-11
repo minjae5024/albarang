@@ -590,6 +590,8 @@ FRI = date(2026, 12, 11)      # 테스트의 오늘(금요일)
     ("12월 4일", "", date(2026, 12, 4)), ("11/25", "", date(2026, 11, 25)), ("1월 5일", "", date(2027, 1, 5)),
     ("4일", "", date(2026, 12, 4)), ("2026-11-03", "", date(2026, 11, 3)), ("26.11.3", "", date(2026, 11, 3)),
     ("20261103", "", date(2026, 11, 3)), ("12월 4일(금)", "", date(2026, 12, 4)),
+    ("다음 주", "", date(2026, 12, 14)), ("이번 주", "", date(2026, 12, 7)), ("지난주", "", date(2026, 11, 30)),
+    ("다음주에", "", date(2026, 12, 14)),
 ])
 def test_read_day(text, prefer, expected):
     assert core.read_day(text, FRI, prefer=prefer) == expected
@@ -764,3 +766,22 @@ def test_new_outputs_are_clean(L):
         assert "~" not in o and "이(가)" not in o and "None" not in o and "알바이 " not in o and "사장님가 " not in o, o
         for word in ("소정근로일", "실근로", "잠정", "해시"):
             assert word not in o, (word, o)
+
+
+def test_week_words_and_default_received_month(L):
+    assert service.view_week(L, demo.DEMO_MINJI, "다음 주").startswith("[주간 근무표] 카페 봄 · 민지 · 2026-12-14(월)부터")
+    assert service.check_received(L, demo.DEMO_JUNHO, "", 1_000_000) == service.check_received(L, demo.DEMO_JUNHO, "2026-11", 1_000_000)
+
+
+def test_owner_answers_without_name(L):
+    A, M, J = codes(demo.practice_store(L))[:3]
+    out = service.answer_change(L, A, 0, True)                      # 직원이 둘이어도 답할 요청이 하나면 그 요청
+    assert "[근무 변경 확정] 민지 · 2026-12-04(금) → 휴무" in out
+    assert "답할 변경 요청이 없어요" in service.answer_change(L, A, 0, True)
+    service.propose_change(L, M, "2026-12-09", "휴무")
+    service.propose_change(L, J, "2026-12-12", "휴무")
+    many = service.answer_change(L, A, 0, True)
+    assert "답할 요청이 2건" in many and "민지 4번" in many and "준호 1번" in many
+    with pytest.raises(UserError):
+        service.answer_change(L, A, 1, True)                        # 번호만으로는 어느 직원인지 알 수 없다
+    assert "[근무 변경 확정] 준호" in service.answer_change(L, A, 1, True, "준호")

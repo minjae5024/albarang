@@ -112,6 +112,10 @@ def read_day(text, today: date, label: str = "날짜", prefer: str = "") -> date
     for word, offset in _REL_DAYS:
         if compact.startswith(word):
             return today + timedelta(days=offset)
+    # '다음 주', '이번 주', '지난주'만 말하면 그 주 월요일로 본다(주간 근무표를 볼 때 쓴다).
+    for word, weeks in _REL_WEEKS:
+        if re.fullmatch(word + r"(?:에|의|중|중에)?", compact):
+            return today - timedelta(days=today.weekday()) + timedelta(days=7 * weeks)
     m = re.search(r"([월화수목금토일])요일", compact) or re.fullmatch(
         r"(?:다다음주|다음주|담주|지지난주|지난주|저번주|이번주|금주)?([월화수목금토일])", compact)
     nums = re.findall(r"\d+", s)
